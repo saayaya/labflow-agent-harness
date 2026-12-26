@@ -25,9 +25,9 @@
       </div>
     </header>
 
-    <main class="workbench" role="main">
+    <div class="workbench">
       <!-- 左侧：对话编排、场景快捷演练、实时 SSE 流与 HITL 审批卡片 -->
-      <section class="pane pane-chat" aria-label="Agent 交互与审批执行区">
+      <main class="pane pane-chat" role="main" aria-label="Agent 交互与审批执行区">
         <div class="pane-header">
           <div>
             <h2 class="pane-title">任务编排与实时执行流</h2>
@@ -78,7 +78,7 @@
             <button id="send-btn" type="submit" class="btn btn-primary">发起运行</button>
           </div>
         </form>
-      </section>
+      </main>
 
       <!-- 右侧：4 大可观测性面板（ReAct 轨迹 / Skills / LLM Wiki / 安全审计 & MCP） -->
       <aside class="pane pane-inspector" aria-label="Harness 工程可观测面板">
@@ -191,7 +191,7 @@
           </div>
         </section>
       </aside>
-    </main>
+    </div>
   </div>
 
   <script src="/static/app.js" defer></script>

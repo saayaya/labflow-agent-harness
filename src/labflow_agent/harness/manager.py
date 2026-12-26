@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Coroutine
 from datetime import datetime
@@ -94,19 +95,44 @@ class RunManager:
         await self._recover_stale_runs()
 
     async def _recover_stale_runs(self) -> None:
-        """重启自愈：清理异常中断的 RUNNING/PENDING 僵尸行，完整保留 WAITING_APPROVAL 检查点。"""
+        """重启自愈：清理异常中断的 RUNNING/PENDING 僵尸行并补写终态事件，保留 WAITING_APPROVAL。"""
         now = datetime.now(BEIJING_TZ).isoformat()
+        err_msg = "服务端重启，上次未完成的运行已自动标记为中止"
+        fail_payload_json = json.dumps(
+            {"error": err_msg, "code": "SERVER_RESTART_RECOVERY"},
+            ensure_ascii=False,
+        )
         async with self.db.write_tx() as conn:
+            async with conn.execute(
+                "SELECT id FROM runs WHERE status IN ('RUNNING', 'PENDING');"
+            ) as cur:
+                stale_ids = [str(r["id"]) for r in await cur.fetchall()]
+            if not stale_ids:
+                return
             await conn.execute(
                 """
                 UPDATE runs
-                SET status = 'FAILED',
-                    error_msg = '服务端重启，上次未完成的运行已自动标记为中止',
-                    updated_at = ?
+                SET status = 'FAILED', error_msg = ?, updated_at = ?
                 WHERE status IN ('RUNNING', 'PENDING');
                 """,
-                (now,),
+                (err_msg, now),
             )
+            for rid in stale_ids:
+                await conn.execute(
+                    """
+                    INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+                    VALUES (?, 'failed', ?, ?);
+                    """,
+                    (rid, fail_payload_json, now),
+                )
+                await conn.execute(
+                    """
+                    UPDATE hitl_approvals
+                    SET status = 'EXPIRED', decided_at = ?
+                    WHERE run_id = ? AND status = 'APPROVED';
+                    """,
+                    (now, rid),
+                )
 
     def _spawn(
         self,
@@ -122,7 +148,7 @@ class RunManager:
                     )
                 except TimeoutError:
                     limit_s = self.settings.run_timeout_seconds
-                    await self.engine._fail_run(
+                    await self.engine.fail_run(
                         run_id,
                         f"运行超过全局超时限制（{limit_s:.0f}s），已强制熔断。",
                         "RUN_TIMEOUT",
@@ -131,7 +157,7 @@ class RunManager:
                     raise
                 except Exception:
                     logger.exception("Unhandled exception in run %s", run_id)
-                    await self.engine._fail_run(
+                    await self.engine.fail_run(
                         run_id,
                         "运行期间发生未预期内部错误，已安全中止（详情见服务端日志）。",
                         "UNHANDLED_EXCEPTION",

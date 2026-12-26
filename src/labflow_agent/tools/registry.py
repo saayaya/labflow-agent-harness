@@ -70,7 +70,7 @@ class SearchKnowledgeInput(BaseModel):
 
 
 class CompileWikiPageInput(BaseModel):
-    topic_slug: str = Field(..., description="目标维基页 slug（3-64 位小写字母、数字、连字符）")
+    topic_slug: str = Field(..., description="目标维基页 slug（3-80 位小写字母、数字、连字符）")
     title: str = Field(..., min_length=2, max_length=120, description="编译后的维基页面标题")
     source_doc_slugs: list[str] = Field(
         default_factory=list,

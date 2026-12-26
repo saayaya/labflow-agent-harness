@@ -22,17 +22,19 @@ class ContextBuilder:
         skill_loader: SkillLoader,
     ) -> None:
         self._workspace_dir = workspace_dir.resolve()
-        self._memory_dir = memory_dir.resolve()
+        # 保留原始 memory_dir 路径，避免 __init__ 提前 resolve() 掩盖 memory 目录本身为符号链接
+        self._memory_dir = memory_dir
         self._skills = skill_loader
 
     def _safe_read_markdown(self, path: Path, root: Path, max_chars: int = 3000) -> str:
+        ws_resolved = self._workspace_dir
         root_resolved = root.resolve()
         try:
-            check_no_symlink_components(path, root_resolved)
+            check_no_symlink_components(path, ws_resolved)
         except ValueError:
             return ""
         resolved = path.resolve()
-        if not resolved.is_relative_to(root_resolved):
+        if not resolved.is_relative_to(ws_resolved) or not resolved.is_relative_to(root_resolved):
             return ""
         if not resolved.is_file():
             return ""

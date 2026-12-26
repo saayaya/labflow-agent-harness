@@ -28,7 +28,31 @@ async def test_chinese_hybrid_search_short_and_long_terms(test_settings: Setting
     short_render = await wiki.search("渲染", top_k=5)
     assert any(h.slug == "nextjs-rendering-strategies" for h in short_render)
 
-    # >=3 字中文长词走 FTS5 trigram BM25 命中
+    # >=3 字中文长词走 FTS5 trigram BM25 命中，且高相关性文档严格排在低相关文档之前
+    await wiki._upsert_index_row(
+        slug="bm25-high-density",
+        title="水合策略深度专题",
+        source_type="wiki",
+        tags=["wiki"],
+        body="水合策略 水合策略 水合策略 渲染水合策略深度剖析",
+        has_conflict=False,
+        source_refs=[],
+        updated_at="2026-12-26T12:00:00+08:00",
+    )
+    await wiki._upsert_index_row(
+        slug="bm25-low-density",
+        title="日常会议流水账",
+        source_type="wiki",
+        tags=["wiki"],
+        body="本周常规汇报包含大量其他杂项记录，仅末尾顺带提过一次水合策略。" + ("无关内容" * 40),
+        has_conflict=False,
+        source_refs=[],
+        updated_at="2026-12-26T12:00:00+08:00",
+    )
+    bm25_hits = await wiki.search("水合策略", top_k=5)
+    slugs_ranked = [h.slug for h in bm25_hits]
+    assert slugs_ranked.index("bm25-high-density") < slugs_ranked.index("bm25-low-density")
+
     long_hits = await wiki.search("渲染策略", top_k=5)
     assert long_hits
     assert long_hits[0].slug == "nextjs-rendering-strategies"

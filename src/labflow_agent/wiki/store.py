@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from datetime import datetime
@@ -188,13 +189,23 @@ class WikiStore:
         """同步本地 raw/、wiki/ 及（可选）LabFlow 可见文档正文到 SQLite FTS5 索引。"""
         count = 0
         for folder, src_type in ((self._raw_dir, "raw"), (self._wiki_dir, "wiki")):
+            try:
+                check_no_symlink_components(folder, self._knowledge_dir)
+            except ValueError:
+                continue
             if not folder.is_dir():
                 continue
             for path in sorted(folder.glob("*.md")):
-                if path.name.lower() == "index.md" or path.is_symlink():
+                if path.name.lower() == "index.md":
+                    continue
+                try:
+                    check_no_symlink_components(path, self._knowledge_dir)
+                except ValueError:
+                    continue
+                if not path.resolve().is_relative_to(self._knowledge_dir):
                     continue
                 slug = path.stem.lower()
-                if not SAFE_SLUG_RE.match(slug):
+                if not SAFE_SLUG_RE.match(slug) or slug in WINDOWS_RESERVED_NAMES:
                     continue
                 text = path.read_text(encoding="utf-8")
                 title = _extract_heading_title(text, slug)
@@ -279,11 +290,9 @@ class WikiStore:
                         for row in await cur.fetchall():
                             slug = str(row["slug"])
                             rank_val = float(row["rank"])
-                            # SQLite bm25() 越负相关性越高，单调递增映射至 (0, 10)
-                            if rank_val < 0:
-                                bm_score = 10.0 * abs(rank_val) / (1.0 + abs(rank_val))
-                            else:
-                                bm_score = 1.0 / (1.0 + rank_val)
+                            # SQLite bm25() 越负越相关；用平滑 Logistic 严格单调映射至 (0, 10)
+                            clamped = max(-20.0, min(20.0, rank_val))
+                            bm_score = 10.0 / (1.0 + math.exp(clamped))
                             scores[slug] = scores.get(slug, 0.0) + bm_score
                             rows_by_slug[slug] = (
                                 str(row["title"]),

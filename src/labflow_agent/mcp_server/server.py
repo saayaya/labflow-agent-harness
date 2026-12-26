@@ -241,7 +241,16 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
 
         # Phase 1: 无 confirm_token -> 创建待审批单，绝不向模型暴露任何令牌
         if confirm_token is None or not confirm_token.strip():
-            preview = await rt.registry.build_delete_preview(task_id, clean_reason)
+            try:
+                preview = await rt.registry.build_delete_preview(task_id, clean_reason)
+            except LabFlowError as exc:
+                preview = {
+                    "task_id": task_id,
+                    "exists_in_visible_scope": False,
+                    "title": f"任务 #{task_id}（上游暂不可达：{exc.code}）",
+                    "reason": clean_reason,
+                    "warning": f"预查目标失败（{exc.message}），请在执行前确认任务状态。",
+                }
             approval = await rt.hitl.create_pending_approval(
                 run_id=None,
                 source="mcp_stdio",

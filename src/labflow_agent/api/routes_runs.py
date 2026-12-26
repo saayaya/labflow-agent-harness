@@ -94,8 +94,10 @@ async def stream_run_events(
         raise GuardrailError(404, "RUN_NOT_FOUND", f"运行记录 {run_id} 不存在")
 
     start_seq = after_seq
-    if last_event_id and last_event_id.strip().isdigit():
-        start_seq = max(start_seq, int(last_event_id.strip()))
+    if last_event_id:
+        cleaned_id = last_event_id.strip()
+        if cleaned_id.isascii() and cleaned_id.isdigit():
+            start_seq = max(start_seq, int(cleaned_id))
 
     async def event_generator() -> AsyncIterator[str]:
         queue = mgr.event_bus.subscribe(run_id)

@@ -81,13 +81,21 @@ class SkillLoader:
             return []
         items: list[SkillCatalogItem] = []
         for entry in sorted(self._skills_dir.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+            try:
+                check_no_symlink_components(entry, self._skills_dir)
+            except ValueError:
+                continue
+            if not entry.is_dir():
                 continue
             skill_name = entry.name.lower()
             if not SAFE_SLUG_RE.match(skill_name) or skill_name in WINDOWS_RESERVED_NAMES:
                 continue
             skill_md = entry / "SKILL.md"
-            if not skill_md.is_file() or skill_md.is_symlink():
+            try:
+                check_no_symlink_components(skill_md, self._skills_dir)
+            except ValueError:
+                continue
+            if not skill_md.is_file():
                 continue
 
             raw_text = skill_md.read_text(encoding="utf-8")
@@ -100,9 +108,18 @@ class SkillLoader:
             if isinstance(raw_refs, list):
                 for r in raw_refs:
                     r_name = str(r).strip()
-                    if SAFE_REF_FILE_RE.match(r_name):
+                    if (
+                        SAFE_REF_FILE_RE.match(r_name)
+                        and Path(r_name).stem.lower() not in WINDOWS_RESERVED_NAMES
+                    ):
                         ref_path = entry / "references" / r_name
-                        if ref_path.is_file() and not ref_path.is_symlink():
+                        try:
+                            check_no_symlink_components(ref_path, self._skills_dir)
+                        except ValueError:
+                            continue
+                        if ref_path.is_file() and ref_path.resolve().is_relative_to(
+                            self._skills_dir
+                        ):
                             refs.append(r_name)
                             ref_tokens += estimate_tokens(ref_path.read_text(encoding="utf-8"))
 

@@ -89,8 +89,9 @@ sequenceDiagram
     alt 人类点击“批准”
         User->>UI: 点击 ✓ 批准执行删除
         UI->>DB: POST /approve → BEGIN IMMEDIATE 原子推进 PENDING→APPROVED & WAITING→RUNNING
+        Engine->>DB: 执行前原子验签（run_id + args_hash）并置 APPROVED→CONSUMED（至多执行一次）
         Engine->>HW1: 服务端直接执行 DELETE（作业 1 再次执行 RBAC 最小权限纵深校验）
-        Engine->>DB: 原子置 CONSUMED + 写 audit_logs + 从检查点恢复 ReAct 汇报回执
+        Engine->>DB: 写 audit_logs + 从检查点恢复 ReAct 汇报回执
     else 人类点击“拒绝”
         User->>UI: 点击 ✕ 拒绝拦截
         UI->>DB: POST /reject → 原子置 REJECTED

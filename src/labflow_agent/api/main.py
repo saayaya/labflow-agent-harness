@@ -1,4 +1,4 @@
-"""FastAPI 应用工厂：lifespan 资源托管、严格本机 CORS、CSP 安全响应头与写请求守卫。"""
+"""FastAPI 应用工厂：lifespan 资源托管、严格本机 CORS、CSP 安全响应头与鉴权守卫。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from labflow_agent.harness.llm_client import LLMClient
 from labflow_agent.harness.manager import RunManager
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB 请求体上限
 
 STRICT_CSP = (
     "default-src 'self'; "
@@ -50,12 +51,7 @@ DOCS_CSP = (
 )
 
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-PROTECTED_GET_PREFIXES = (
-    "/api/v1/runs",
-    "/api/v1/approvals",
-    "/api/v1/audit",
-    "/api/v1/memory",
-)
+PUBLIC_API_PATHS = frozenset({"/api/v1/health"})
 
 
 def _apply_security_headers(response: Response, path: str) -> Response:
@@ -81,7 +77,7 @@ def _error_response(
 
 
 class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
-    """为全部响应（含 401/403/415）注入安全头与严格 CSP，并执行 Origin/API Key/JSON 守卫。"""
+    """为全部响应注入安全头与严格 CSP，并对非公开 API 路由执行 API Key/Origin/JSON 守卫。"""
 
     def __init__(self, app: Any, settings: Settings) -> None:
         super().__init__(app)
@@ -92,18 +88,20 @@ class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         path = request.url.path
+        method = request.method.upper()
 
-        if self._api_key and path.startswith("/api/v1/"):
-            needs_key = (
-                request.method in MUTATING_METHODS
-                or path.startswith(PROTECTED_GET_PREFIXES)
-            )
-            if needs_key:
-                provided = request.headers.get("x-api-key", "").strip()
-                if not provided or not hmac.compare_digest(provided, self._api_key):
-                    return _error_response(401, "UNAUTHORIZED", "缺少或无效的 X-API-Key", path)
+        # CORS 预检 OPTIONS 放行由外层 CORSMiddleware 处理
+        if (
+            self._api_key
+            and path.startswith("/api/v1/")
+            and method != "OPTIONS"
+            and path not in PUBLIC_API_PATHS
+        ):
+            provided = request.headers.get("x-api-key", "").strip()
+            if not provided or not hmac.compare_digest(provided, self._api_key):
+                return _error_response(401, "UNAUTHORIZED", "缺少或无效的 X-API-Key", path)
 
-        if path.startswith("/api/v1/") and request.method in MUTATING_METHODS:
+        if path.startswith("/api/v1/") and method in MUTATING_METHODS:
             origin = request.headers.get("origin")
             if origin is not None:
                 cleaned_origin = origin.strip().rstrip("/")
@@ -115,11 +113,18 @@ class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
                         path,
                     )
 
-            # 读取真实请求体长度以同时覆盖 Transfer-Encoding: chunked 绕过
             raw_body = await request.body()
+            if len(raw_body) > MAX_REQUEST_BODY_BYTES:
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "请求体超过 1 MiB 大小限制",
+                    path,
+                )
             if len(raw_body) > 0:
-                ctype = request.headers.get("content-type", "").lower()
-                if "application/json" not in ctype:
+                raw_ct = request.headers.get("content-type", "")
+                media_type = raw_ct.split(";", 1)[0].strip().lower()
+                if media_type != "application/json":
                     return _error_response(
                         415,
                         "UNSUPPORTED_MEDIA_TYPE",
@@ -163,6 +168,8 @@ def create_app(
         lifespan=lifespan,
     )
 
+    # Starlette LIFO：先注册内层安全守卫，后注册外层 CORSMiddleware（确保预检放行与错误头完整）
+    app.add_middleware(SecurityAndWriteGuardMiddleware, settings=cfg)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origin_list,
@@ -170,7 +177,6 @@ def create_app(
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "X-API-Key", "Last-Event-ID"],
     )
-    app.add_middleware(SecurityAndWriteGuardMiddleware, settings=cfg)
 
     @app.exception_handler(GuardrailError)
     async def _guardrail_handler(req: Request, exc: GuardrailError) -> JSONResponse:
