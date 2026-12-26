@@ -277,12 +277,13 @@ class WikiStore:
                     """
                     SELECT slug, title, source_type, tags_csv, body, has_conflict
                     FROM wiki_docs
-                    WHERE title LIKE ? ESCAPE '\\'
+                    WHERE slug LIKE ? ESCAPE '\\'
+                       OR title LIKE ? ESCAPE '\\'
                        OR tags_csv LIKE ? ESCAPE '\\'
                        OR body LIKE ? ESCAPE '\\'
                     LIMIT ?;
                     """,
-                    (escaped, escaped, escaped, k * 2),
+                    (escaped, escaped, escaped, escaped, k * 2),
                 ) as cur:
                     for row in await cur.fetchall():
                         slug = str(row["slug"])
