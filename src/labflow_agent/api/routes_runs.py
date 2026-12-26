@@ -110,9 +110,14 @@ async def stream_run_events(
                     if ev.event_type in TERMINAL_EVENTS:
                         return
 
-            # 若历史已处于终态且无未读事件则直接结束
+            # 若历史已处于终态，务必再次排空 seq > last_sent 避免首尾竞态漏帧
             current = await mgr.engine.get_run_detail(run_id)
             if current is not None and current.status in TERMINAL_STATUSES:
+                tail = await mgr.engine.list_events_after(run_id, after_seq=last_sent)
+                for t_ev in tail:
+                    if t_ev.seq > last_sent:
+                        yield _format_sse(t_ev)
+                        last_sent = t_ev.seq
                 return
 
             # 2) 实时流推送 + 15s 保活心跳
@@ -159,11 +164,16 @@ async def approve_run_action(
     request: Request,
 ) -> dict[str, Any]:
     mgr = _get_manager(request)
-    record = await mgr.hitl.decide_harness_approval(
-        run_id=run_id,
-        approval_id=body.approval_id,
-        approve=True,
-    )
+    try:
+        record = await mgr.hitl.decide_harness_approval(
+            run_id=run_id,
+            approval_id=body.approval_id,
+            approve=True,
+        )
+    except GuardrailError as exc:
+        if exc.emitted_event is not None:
+            mgr.event_bus.publish(exc.emitted_event)
+        raise
     mgr.schedule_resume(run_id, body.approval_id, approved=True)
     return {"ok": True, "data": record.model_dump()}
 
@@ -175,11 +185,16 @@ async def reject_run_action(
     request: Request,
 ) -> dict[str, Any]:
     mgr = _get_manager(request)
-    record = await mgr.hitl.decide_harness_approval(
-        run_id=run_id,
-        approval_id=body.approval_id,
-        approve=False,
-    )
+    try:
+        record = await mgr.hitl.decide_harness_approval(
+            run_id=run_id,
+            approval_id=body.approval_id,
+            approve=False,
+        )
+    except GuardrailError as exc:
+        if exc.emitted_event is not None:
+            mgr.event_bus.publish(exc.emitted_event)
+        raise
     mgr.schedule_resume(run_id, body.approval_id, approved=False)
     return {"ok": True, "data": record.model_dump()}
 

@@ -128,3 +128,4 @@ class RunDetail(RunSummary):
     pending_approval: HitlApprovalRecord | None = None
     steps: list[RunStepRecord] = Field(default_factory=list)
     events_count: int = 0
+    last_seq: int = 0

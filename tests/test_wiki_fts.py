@@ -78,6 +78,18 @@ async def test_compile_wiki_detects_cross_source_conflict_and_rebuilds_index(
     index_md = wiki.read_index_markdown()
     assert "[[mcp-version-audit]]" in index_md
 
+    # 未编译的 raw 笔记即便正文出现 CONFLICT 字样也不应误标 has_conflict
+    raw_doc = await wiki.get_doc("legacy-mcp-note")
+    assert raw_doc is not None and raw_doc.has_conflict is False
+
+    # 编译产物正确标记 has_conflict=True 且重启同步后不丢冲突标记
+    compiled_doc = await wiki.get_doc("mcp-version-audit")
+    assert compiled_doc is not None and compiled_doc.has_conflict is True
+    await wiki.sync_corpus(labflow_client=labflow)
+    resynced = await wiki.get_doc("mcp-version-audit")
+    assert resynced is not None and resynced.has_conflict is True
+    assert len(resynced.source_refs) >= 2
+
     # 重新编译同一 slug 不得在 FTS5 表产生重复行
     await wiki.compile_wiki_page(
         topic_slug="mcp-version-audit",
@@ -98,3 +110,20 @@ def test_slug_validation_blocks_path_traversal_and_windows_reserved_names() -> N
         with pytest.raises(ValueError):
             validate_safe_slug(bad)
     assert validate_safe_slug("mcp-upgrade-guide") == "mcp-upgrade-guide"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_overdue_limit_filters_before_truncation(test_settings: Settings) -> None:
+    db = HarnessDatabase(test_settings.resolved_db_path)
+    await db.initialize()
+    labflow = SandboxLabFlowClient(db)
+    await labflow.ensure_seeded()
+
+    # 插入一条更早截止但已 DONE 的任务，验证 overdue=True & limit=1 仍正确返回已逾期未完成任务 #7
+    early_done = await labflow.create_task(title="早期已完成任务", due_date="2025-01-01")
+    await labflow.update_task_status(task_id=early_done.id, status="DONE")
+
+    overdue_top1 = await labflow.list_tasks(overdue=True, limit=1)
+    assert len(overdue_top1) == 1
+    assert overdue_top1[0].id == 7
+    assert overdue_top1[0].is_overdue is True

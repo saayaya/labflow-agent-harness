@@ -293,6 +293,24 @@ class ToolRegistry:
             "warning": "此删除操作不可逆，将永久移除该任务记录。",
         }
 
+    async def build_dangerous_preview(
+        self, tool_name: str, args: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """为任意 DANGEROUS 高危工具构建规范化参数与审批预览（与循环引擎解耦）。"""
+        if tool_name == "delete_task":
+            parsed = self.validate_args(tool_name, args)
+            if not isinstance(parsed, DeleteTaskInput):
+                raise TypeError("期望 DeleteTaskInput 参数模型")
+            canonical = {"task_id": parsed.task_id, "reason": parsed.reason.strip()}
+            preview = await self.build_delete_preview(parsed.task_id, parsed.reason)
+            return canonical, preview
+        canonical_generic = {k: v for k, v in args.items() if k != "confirm_token"}
+        return canonical_generic, {
+            "tool_name": tool_name,
+            "args": canonical_generic,
+            "warning": "高危操作，请人工核对参数后审批。",
+        }
+
     async def execute(self, tool_name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
         spec = self._specs.get(tool_name)
         if spec is None:
@@ -301,7 +319,8 @@ class ToolRegistry:
         return await spec.handler(parsed)
 
     async def _handle_list_tasks(self, args: BaseModel) -> dict[str, Any]:
-        assert isinstance(args, ListTasksInput)
+        if not isinstance(args, ListTasksInput):
+            raise TypeError("期望 ListTasksInput")
         tasks = await self._labflow.list_tasks(
             status=args.status,
             priority=args.priority,
@@ -317,7 +336,8 @@ class ToolRegistry:
         }
 
     async def _handle_create_task(self, args: BaseModel) -> dict[str, Any]:
-        assert isinstance(args, CreateTaskInput)
+        if not isinstance(args, CreateTaskInput):
+            raise TypeError("期望 CreateTaskInput")
         created = await self._labflow.create_task(
             title=args.title,
             description=args.description,
@@ -327,7 +347,8 @@ class ToolRegistry:
         return {"created": True, "task": created.model_dump()}
 
     async def _handle_update_task_status(self, args: BaseModel) -> dict[str, Any]:
-        assert isinstance(args, UpdateTaskStatusInput)
+        if not isinstance(args, UpdateTaskStatusInput):
+            raise TypeError("期望 UpdateTaskStatusInput")
         before, after = await self._labflow.update_task_status(
             task_id=args.task_id,
             status=args.status,
@@ -339,7 +360,8 @@ class ToolRegistry:
         }
 
     async def _handle_delete_task(self, args: BaseModel) -> dict[str, Any]:
-        assert isinstance(args, DeleteTaskInput)
+        if not isinstance(args, DeleteTaskInput):
+            raise TypeError("期望 DeleteTaskInput")
         receipt = await self._labflow.delete_task(args.task_id)
         return {
             "deleted": receipt.deleted,
@@ -349,7 +371,8 @@ class ToolRegistry:
         }
 
     async def _handle_search_knowledge(self, args: BaseModel) -> dict[str, Any]:
-        assert isinstance(args, SearchKnowledgeInput)
+        if not isinstance(args, SearchKnowledgeInput):
+            raise TypeError("期望 SearchKnowledgeInput")
         hits = await self._wiki.search(args.query, top_k=args.top_k)
         return {
             "query": args.query,
@@ -358,7 +381,8 @@ class ToolRegistry:
         }
 
     async def _handle_compile_wiki_page(self, args: BaseModel) -> dict[str, Any]:
-        assert isinstance(args, CompileWikiPageInput)
+        if not isinstance(args, CompileWikiPageInput):
+            raise TypeError("期望 CompileWikiPageInput")
         res = await self._wiki.compile_wiki_page(
             topic_slug=args.topic_slug,
             title=args.title,
@@ -369,7 +393,8 @@ class ToolRegistry:
         return res.model_dump()
 
     async def _handle_load_skill(self, args: BaseModel) -> dict[str, Any]:
-        assert isinstance(args, LoadSkillInput)
+        if not isinstance(args, LoadSkillInput):
+            raise TypeError("期望 LoadSkillInput")
         loaded = self._skills.load_skill(args.skill_name, reference_file=args.reference_file)
         return loaded.model_dump()
 

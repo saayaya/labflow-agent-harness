@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field
 
+from labflow_agent.harness.guardrails import check_no_symlink_components
 from labflow_agent.wiki.store import SAFE_SLUG_RE, WINDOWS_RESERVED_NAMES
 
 SAFE_REF_FILE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}\.md$")
@@ -65,10 +66,12 @@ class SkillLoader:
 
     def _safe_resolve_file(self, base: Path, relative: Path) -> Path:
         base_resolved = base.resolve()
-        target = (base_resolved / relative).resolve()
+        raw_target = base / relative
+        check_no_symlink_components(raw_target, base_resolved)
+        target = raw_target.resolve()
         if not target.is_relative_to(base_resolved):
             raise ValueError("检测到非法技能路径穿越")
-        if target.is_symlink() or not target.is_file():
+        if not target.is_file():
             raise FileNotFoundError(f"目标技能文件不存在或不允许访问: {relative}")
         return target
 
@@ -126,7 +129,9 @@ class SkillLoader:
     ) -> SkillLoadResult:
         """按需加载 L2（SKILL.md）或 L3（references/<file>.md）。"""
         safe_name = self._validate_skill_name(skill_name)
-        skill_dir = (self._skills_dir / safe_name).resolve()
+        raw_skill_dir = self._skills_dir / safe_name
+        check_no_symlink_components(raw_skill_dir, self._skills_dir)
+        skill_dir = raw_skill_dir.resolve()
         if not skill_dir.is_relative_to(self._skills_dir) or not skill_dir.is_dir():
             raise FileNotFoundError(f"技能不存在: {safe_name}")
 
@@ -150,8 +155,13 @@ class SkillLoader:
             )
 
         clean_ref = reference_file.strip()
-        if not SAFE_REF_FILE_RE.match(clean_ref):
-            raise ValueError("reference_file 仅允许纯文件名（如 template.md），严禁路径分隔符")
+        if (
+            not SAFE_REF_FILE_RE.match(clean_ref)
+            or Path(clean_ref).stem.lower() in WINDOWS_RESERVED_NAMES
+        ):
+            raise ValueError(
+                "reference_file 仅允许安全纯文件名（如 template.md），严禁路径分隔符或系统保留名"
+            )
         ref_path = self._safe_resolve_file(skill_dir / "references", Path(clean_ref))
         ref_text = ref_path.read_text(encoding="utf-8")
         return SkillLoadResult(

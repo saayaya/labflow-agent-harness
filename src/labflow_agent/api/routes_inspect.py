@@ -157,22 +157,35 @@ async def get_memory_snapshot(request: Request) -> dict[str, Any]:
 @router.get("/mcp-config")
 async def get_mcp_config(request: Request) -> dict[str, Any]:
     mgr = _get_manager(request)
+    ws_posix = str(mgr.settings.workspace_dir).replace("\\", "/")
     cfg_path = mgr.settings.workspace_dir / "configs" / "mcp.example.json"
     if cfg_path.is_file():
         config_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+        # 动态替换为当前运行工作区绝对路径，避免返回写死的开发者本机路径
+        server_cfg = config_obj.get("mcpServers", {}).get("labflow-agent-mcp")
+        if isinstance(server_cfg, dict):
+            args_list = server_cfg.get("args")
+            if (
+                isinstance(args_list, list)
+                and len(args_list) >= 2
+                and args_list[0] == "--directory"
+            ):
+                args_list[1] = ws_posix
+            env_map = server_cfg.get("env")
+            if isinstance(env_map, dict):
+                env_map["HARNESS_WORKSPACE_DIR"] = ws_posix
+                env_map["LABFLOW_MODE"] = mgr.settings.labflow_mode
     else:
         config_obj = {
             "mcpServers": {
                 "labflow-agent-mcp": {
                     "command": "uv",
-                    "args": [
-                        "--directory",
-                        str(mgr.settings.workspace_dir).replace("\\", "/"),
-                        "run",
-                        "labflow-agent",
-                        "mcp",
-                    ],
-                    "env": {"PYTHONUTF8": "1", "LABFLOW_MODE": mgr.settings.labflow_mode},
+                    "args": ["--directory", ws_posix, "run", "labflow-agent", "mcp"],
+                    "env": {
+                        "PYTHONUTF8": "1",
+                        "HARNESS_WORKSPACE_DIR": ws_posix,
+                        "LABFLOW_MODE": mgr.settings.labflow_mode,
+                    },
                 }
             }
         }

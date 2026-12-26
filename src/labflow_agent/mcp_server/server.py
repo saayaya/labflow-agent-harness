@@ -8,10 +8,13 @@ LabFlow MCP 2.3.0 服务端（薄适配层）：
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -55,16 +58,23 @@ class _McpRuntime:
         self.registry = ToolRegistry(labflow=self.labflow, wiki=self.wiki, skills=self.skills)
         self.hitl = HitlApprovalService(self.db, default_ttl_seconds=settings.hitl_ttl_seconds)
         self.audit = AuditLogger(self.db)
+        self._init_lock = asyncio.Lock()
         self._ready = False
 
     async def ensure_ready(self) -> None:
         if self._ready:
             return
-        await self.db.initialize()
-        if isinstance(self.labflow, SandboxLabFlowClient):
-            await self.labflow.ensure_seeded()
-        await self.wiki.sync_corpus(labflow_client=self.labflow)
-        self._ready = True
+        async with self._init_lock:
+            if self._ready:
+                return
+            await self.db.initialize()
+            if isinstance(self.labflow, SandboxLabFlowClient):
+                await self.labflow.ensure_seeded()
+            await self.wiki.sync_corpus(labflow_client=self.labflow)
+            self._ready = True
+
+    async def close(self) -> None:
+        await self.labflow.close()
 
 
 def build_mcp_server(settings: Settings | None = None) -> MCPServer:
@@ -72,12 +82,21 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
     cfg = settings or get_settings()
     rt = _McpRuntime(cfg)
 
+    @asynccontextmanager
+    async def mcp_lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        await rt.ensure_ready()
+        try:
+            yield
+        finally:
+            await rt.close()
+
     mcp = MCPServer(
         name="LabFlow Agent MCP",
         instructions=(
             "上海大学通信学院 LabFlow 课题组协作与知识库 MCP 2.3.0 服务端。"
             "支持任务查询/创建/更新、高危删除带外 HITL 审批、Skills 渐进加载与 LLM Wiki 编译。"
         ),
+        lifespan=mcp_lifespan,
     )
 
     @mcp.tool(
@@ -309,6 +328,13 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
                 "search_knowledge",
                 {"query": query, "top_k": top_k},
             )
+            await rt.audit.log(
+                run_id=None,
+                tool_name="search_knowledge",
+                risk_level="READ",
+                action="MCP_ALLOWED",
+                detail={"query": query[:64], "count": result.get("count", 0)},
+            )
             return _dump_json(result)
         except ValueError as exc:
             return _dump_json({"ok": False, "error": str(exc)})
@@ -374,6 +400,13 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
             result = await rt.registry.execute(
                 "load_skill",
                 {"skill_name": skill_name, "reference_file": reference_file},
+            )
+            await rt.audit.log(
+                run_id=None,
+                tool_name="load_skill",
+                risk_level="READ",
+                action="MCP_ALLOWED",
+                detail={"skill_name": skill_name, "reference_file": reference_file},
             )
             return _dump_json(result)
         except (ValueError, FileNotFoundError) as exc:

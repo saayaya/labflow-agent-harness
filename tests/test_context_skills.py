@@ -47,7 +47,16 @@ def test_skills_loader_blocks_path_traversal_and_reserved_names(
         with pytest.raises((ValueError, FileNotFoundError)):
             loader.load_skill(bad_skill)
 
-    for bad_ref in ("../SKILL.md", "../../AGENTS.md", "sub/file.md", "missing.md"):
+    for bad_ref in (
+        "../SKILL.md",
+        "../../AGENTS.md",
+        "sub/file.md",
+        "missing.md",
+        "CON.md",
+        "nul.md",
+        "AUX.md",
+        "COM1.md",
+    ):
         with pytest.raises((ValueError, FileNotFoundError)):
             loader.load_skill("weekly-standup", reference_file=bad_ref)
 

@@ -31,6 +31,7 @@ STRICT_CSP = (
     "img-src 'self' data:; "
     "connect-src 'self'; "
     "font-src 'self'; "
+    "form-action 'self'; "
     "object-src 'none'; "
     "base-uri 'none'; "
     "frame-ancestors 'none'"
@@ -42,23 +43,45 @@ DOCS_CSP = (
     "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
     "img-src 'self' data: https://fastapi.tiangolo.com; "
     "connect-src 'self'; "
+    "form-action 'self'; "
     "object-src 'none'; "
     "base-uri 'none'; "
     "frame-ancestors 'none'"
 )
 
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+PROTECTED_GET_PREFIXES = (
+    "/api/v1/runs",
+    "/api/v1/approvals",
+    "/api/v1/audit",
+    "/api/v1/memory",
+)
 
 
-def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(
+def _apply_security_headers(response: Response, path: str) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        DOCS_CSP if path in ("/docs", "/redoc") else STRICT_CSP
+    )
+    return response
+
+
+def _error_response(
+    status_code: int, code: str, message: str, path: str = "/api/v1"
+) -> JSONResponse:
+    res = JSONResponse(
         status_code=status_code,
         content={"ok": False, "error": {"code": code, "message": message}},
     )
+    _apply_security_headers(res, path)
+    return res
 
 
 class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
-    """为所有响应注入安全头与严格 CSP，并对写请求执行 Origin/API Key/JSON 守卫。"""
+    """为全部响应（含 401/403/415）注入安全头与严格 CSP，并执行 Origin/API Key/JSON 守卫。"""
 
     def __init__(self, app: Any, settings: Settings) -> None:
         super().__init__(app)
@@ -70,6 +93,16 @@ class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
     ) -> Response:
         path = request.url.path
 
+        if self._api_key and path.startswith("/api/v1/"):
+            needs_key = (
+                request.method in MUTATING_METHODS
+                or path.startswith(PROTECTED_GET_PREFIXES)
+            )
+            if needs_key:
+                provided = request.headers.get("x-api-key", "").strip()
+                if not provided or not hmac.compare_digest(provided, self._api_key):
+                    return _error_response(401, "UNAUTHORIZED", "缺少或无效的 X-API-Key", path)
+
         if path.startswith("/api/v1/") and request.method in MUTATING_METHODS:
             origin = request.headers.get("origin")
             if origin is not None:
@@ -79,32 +112,23 @@ class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
                         403,
                         "ORIGIN_FORBIDDEN",
                         f"拒绝跨站写请求：来源 {cleaned_origin} 不在允许白名单内",
+                        path,
                     )
 
-            if self._api_key:
-                provided = request.headers.get("x-api-key", "").strip()
-                if not provided or not hmac.compare_digest(provided, self._api_key):
-                    return _error_response(401, "UNAUTHORIZED", "缺少或无效的 X-API-Key")
-
-            content_len = request.headers.get("content-length", "0").strip()
-            if content_len.isdigit() and int(content_len) > 0:
+            # 读取真实请求体长度以同时覆盖 Transfer-Encoding: chunked 绕过
+            raw_body = await request.body()
+            if len(raw_body) > 0:
                 ctype = request.headers.get("content-type", "").lower()
                 if "application/json" not in ctype:
                     return _error_response(
                         415,
                         "UNSUPPORTED_MEDIA_TYPE",
                         "API 写接口仅接受 application/json 请求体",
+                        path,
                     )
 
         response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-        response.headers["Content-Security-Policy"] = (
-            DOCS_CSP if path in ("/docs", "/redoc") else STRICT_CSP
-        )
-        return response
+        return _apply_security_headers(response, path)
 
 
 def create_app(
@@ -149,16 +173,16 @@ def create_app(
     app.add_middleware(SecurityAndWriteGuardMiddleware, settings=cfg)
 
     @app.exception_handler(GuardrailError)
-    async def _guardrail_handler(_req: Request, exc: GuardrailError) -> JSONResponse:
-        return _error_response(exc.status_code, exc.code, exc.message)
+    async def _guardrail_handler(req: Request, exc: GuardrailError) -> JSONResponse:
+        return _error_response(exc.status_code, exc.code, exc.message, req.url.path)
 
     @app.exception_handler(LabFlowError)
-    async def _labflow_handler(_req: Request, exc: LabFlowError) -> JSONResponse:
-        return _error_response(exc.status_code, exc.code, exc.message)
+    async def _labflow_handler(req: Request, exc: LabFlowError) -> JSONResponse:
+        return _error_response(exc.status_code, exc.code, exc.message, req.url.path)
 
     @app.exception_handler(ValueError)
-    async def _value_handler(_req: Request, exc: ValueError) -> JSONResponse:
-        return _error_response(400, "VALIDATION_ERROR", str(exc))
+    async def _value_handler(req: Request, exc: ValueError) -> JSONResponse:
+        return _error_response(400, "VALIDATION_ERROR", str(exc), req.url.path)
 
     app.include_router(runs_router)
     app.include_router(inspect_router)
@@ -179,6 +203,3 @@ def create_app(
         )
 
     return app
-
-
-app = create_app()

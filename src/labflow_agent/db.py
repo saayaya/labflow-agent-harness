@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS hitl_approvals (
 
 CREATE INDEX IF NOT EXISTS idx_hitl_run ON hitl_approvals(run_id, status);
 CREATE INDEX IF NOT EXISTS idx_hitl_status ON hitl_approvals(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_hitl_token_hash ON hitl_approvals(confirm_token_hash);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,10 +170,10 @@ class HarnessDatabase:
         )
         conn.row_factory = aiosqlite.Row
         try:
+            await conn.execute("PRAGMA busy_timeout = 5000;")
             await conn.execute("PRAGMA journal_mode = WAL;")
             await conn.execute("PRAGMA synchronous = NORMAL;")
             await conn.execute("PRAGMA foreign_keys = ON;")
-            await conn.execute("PRAGMA busy_timeout = 5000;")
             yield conn
         finally:
             await conn.close()

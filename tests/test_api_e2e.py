@@ -36,16 +36,25 @@ async def test_health_csp_origin_guard_and_api_key(test_settings: Settings) -> N
             assert home.status_code == 200
             csp = home.headers.get("content-security-policy", "")
             assert "script-src 'self'" in csp
+            assert "form-action 'self'" in csp
             assert "'unsafe-inline'" not in csp
             assert home.headers.get("x-frame-options") == "DENY"
             assert home.headers.get("x-content-type-options") == "nosniff"
 
-            # 2) 健康检查接口
+            # 2) 健康检查接口公开可访问，但开启 HARNESS_API_KEY 后敏感 GET 须携带密钥
             health = await c.get("/api/v1/health")
             assert health.status_code == 200
             hdata = health.json()["data"]
             assert hdata["mcp_sdk"] == "2.3.0"
             assert hdata["db"]["connected"] is True
+
+            unauth_audit = await c.get("/api/v1/audit")
+            assert unauth_audit.status_code == 401
+            assert unauth_audit.headers.get("x-frame-options") == "DENY"
+            assert "script-src 'self'" in unauth_audit.headers.get("content-security-policy", "")
+
+            auth_audit = await c.get("/api/v1/audit", headers={"X-API-Key": "secret-ops-key"})
+            assert auth_audit.status_code == 200
 
             # 3) 跨站 Origin 写请求必须被 403 ORIGIN_FORBIDDEN 拦死
             evil = await c.post(
@@ -111,6 +120,7 @@ async def test_api_sse_replay_and_full_hitl_approve_reject(test_settings: Settin
 
             inj_detail = (await c.get(f"/api/v1/runs/{inj_id}")).json()["data"]
             assert inj_detail["status"] == "WAITING_APPROVAL"
+            assert inj_detail["last_seq"] > 0
             apr_id = inj_detail["pending_approval"]["id"]
 
             r_rej = await c.post(

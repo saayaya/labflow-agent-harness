@@ -11,7 +11,7 @@ import asyncio
 import json
 import secrets
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from labflow_agent.clients.base import BEIJING_TZ, LabFlowError
@@ -20,13 +20,16 @@ from labflow_agent.db import HarnessDatabase
 from labflow_agent.harness.context import ContextBuilder
 from labflow_agent.harness.guardrails import (
     AuditLogger,
+    GuardrailError,
     HitlApprovalService,
     compress_observation,
+    compute_args_hash,
     detect_prompt_injection,
     sanitize_and_wrap_untrusted,
 )
 from labflow_agent.harness.llm_client import LLMClient, LLMError
 from labflow_agent.harness.models import (
+    HitlApprovalRecord,
     LLMMessage,
     RunDetail,
     RunEventRecord,
@@ -246,7 +249,11 @@ class ReActHarnessEngine:
             ) as cur_steps:
                 step_rows = await cur_steps.fetchall()
             async with conn.execute(
-                "SELECT COUNT(*) AS c FROM run_events WHERE run_id = ?;",
+                """
+                SELECT COUNT(*) AS c, COALESCE(MAX(seq), 0) AS m
+                FROM run_events
+                WHERE run_id = ?;
+                """,
                 (run_id,),
             ) as cur_ev:
                 ev_row = await cur_ev.fetchone()
@@ -311,6 +318,7 @@ class ReActHarnessEngine:
             updated_at=str(row["updated_at"]),
             steps=steps,
             events_count=int(ev_row["c"]) if ev_row else 0,
+            last_seq=int(ev_row["m"]) if ev_row else 0,
         )
 
     async def execute_run(self, run_id: str) -> None:
@@ -413,8 +421,26 @@ class ReActHarnessEngine:
 
         if approved:
             try:
+                # 执行前强制从数据库原子验签并消费 APPROVED 记录，绝不盲信内存布尔值
+                await self._hitl.claim_approved_harness_action(
+                    run_id=run_id,
+                    approval_id=approval_id,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                )
+            except GuardrailError as exc:
+                await self._audit.log(
+                    run_id=run_id,
+                    tool_name=tool_name,
+                    risk_level="DANGEROUS",
+                    action="HITL_CLAIM_BLOCKED",
+                    detail={"approval_id": approval_id, "code": exc.code, "message": exc.message},
+                )
+                await self._fail_run(run_id, f"审批状态复核失败：{exc.message}", exc.code)
+                return
+
+            try:
                 result_dict = await self._registry.execute(tool_name, tool_args)
-                await self._hitl.mark_consumed(approval_id)
                 await self._audit.log(
                     run_id=run_id,
                     tool_name=tool_name,
@@ -424,8 +450,7 @@ class ReActHarnessEngine:
                 )
                 raw_json = json.dumps(result_dict, ensure_ascii=False)
                 consecutive_errors = 0
-            except (LabFlowError, ValueError, KeyError) as exc:
-                await self._hitl.mark_consumed(approval_id)
+            except (LabFlowError, ValueError, KeyError, TypeError) as exc:
                 err_payload = {"ok": False, "error": str(exc)}
                 await self._audit.log(
                     run_id=run_id,
@@ -504,11 +529,13 @@ class ReActHarnessEngine:
                 (_serialize_messages(messages), consecutive_errors, now, run_id),
             )
 
+        # 若 HITL 恰好发生在最后一步，额外给予 1 次终结汇总机会让模型汇报审批回执
+        effective_max_steps = max(max_steps, step_count + 1)
         await self._drive_loop(
             run_id=run_id,
             messages=messages,
             step_count=step_count,
-            max_steps=max_steps,
+            max_steps=effective_max_steps,
             consecutive_errors=consecutive_errors,
             loaded_skills=loaded_skills,
             nonce=nonce,
@@ -597,6 +624,13 @@ class ReActHarnessEngine:
                     status_bar_snapshot=status_bar.render_xml(),
                 )
                 now = datetime.now(BEIJING_TZ).isoformat()
+                comp_payload: dict[str, Any] = {
+                    "step": step_count,
+                    "final_answer": final_answer,
+                    "loaded_skills": loaded_skills,
+                    "status_bar": status_bar.model_dump(),
+                }
+                # 同一 BEGIN IMMEDIATE 事务内原子落库 COMPLETED 与 completed 事件，消除竞态丢帧
                 async with self._db.write_tx() as conn:
                     await conn.execute(
                         """
@@ -620,15 +654,22 @@ class ReActHarnessEngine:
                             run_id,
                         ),
                     )
-                await self.emit_event(
-                    run_id,
-                    "completed",
-                    {
-                        "step": step_count,
-                        "final_answer": final_answer,
-                        "loaded_skills": loaded_skills,
-                        "status_bar": status_bar.model_dump(),
-                    },
+                    cur_ev = await conn.execute(
+                        """
+                        INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+                        VALUES (?, 'completed', ?, ?);
+                        """,
+                        (run_id, json.dumps(comp_payload, ensure_ascii=False), now),
+                    )
+                    comp_seq = int(cur_ev.lastrowid or 0)
+                self._bus.publish(
+                    RunEventRecord(
+                        seq=comp_seq,
+                        run_id=run_id,
+                        event_type="completed",
+                        payload=comp_payload,
+                        created_at=now,
+                    )
                 )
                 return
 
@@ -699,45 +740,121 @@ class ReActHarnessEngine:
                 messages.append(
                     LLMMessage(role="tool", content=wrapped_err, tool_call_id=tc.id, name=tc.name)
                 )
-                continue
-
-            # DANGEROUS 级工具：硬拦截 -> 落库 PENDING 审批单 + 检查点暂停 Run
-            if spec.risk_level == "DANGEROUS":
-                task_id = int(tc.arguments["task_id"])
-                reason = str(tc.arguments.get("reason") or "")
-                preview = await self._registry.build_delete_preview(task_id, reason)
-                approval = await self._hitl.create_pending_approval(
-                    run_id=run_id,
-                    source="harness",
-                    tool_name=tc.name,
-                    args={"task_id": task_id, "reason": reason.strip()},
-                    preview=preview,
-                )
-                await self._audit.log(
-                    run_id=run_id,
-                    tool_name=tc.name,
-                    risk_level="DANGEROUS",
-                    action="HITL_REQUIRED",
-                    detail={"approval_id": approval.id, "task_id": task_id, "step": step_count},
-                )
                 await self._record_step(
                     run_id=run_id,
                     step_index=step_count,
-                    role="hitl_pause",
+                    role="tool",
                     thought=llm_res.content,
                     tool_call_id=tc.id,
                     tool_name=tc.name,
                     tool_args=tc.arguments,
-                    tool_result_raw=json.dumps(preview, ensure_ascii=False),
-                    tool_result_compressed=f"等待人工审批 ({approval.id})",
+                    tool_result_raw=raw_err,
+                    tool_result_compressed=raw_err,
                     status_bar_snapshot=status_bar.render_xml(),
                 )
-                now = datetime.now(BEIJING_TZ).isoformat()
-                pending_args_json = json.dumps(
-                    {"task_id": task_id, "reason": reason.strip()},
-                    ensure_ascii=False,
+                await self.emit_event(
+                    run_id,
+                    "step_error",
+                    {
+                        "step": step_count,
+                        "error": str(exc),
+                        "consecutive_errors": consecutive_errors,
+                    },
                 )
+                continue
+
+            # DANGEROUS 级工具：在单一 BEGIN IMMEDIATE 事务内原子创建审批单 + 暂停 Run + 落库事件
+            if spec.risk_level == "DANGEROUS":
+                canonical_args, preview = await self._registry.build_dangerous_preview(
+                    tc.name, tc.arguments
+                )
+                now_dt = datetime.now(BEIJING_TZ)
+                now_iso = now_dt.isoformat()
+                expires_iso = (
+                    now_dt + timedelta(seconds=self._settings.hitl_ttl_seconds)
+                ).isoformat()
+                approval_id = f"apr_{secrets.token_hex(8)}"
+                args_hash = compute_args_hash(tc.name, canonical_args)
+                approval = HitlApprovalRecord(
+                    id=approval_id,
+                    run_id=run_id,
+                    source="harness",
+                    tool_name=tc.name,
+                    args=canonical_args,
+                    args_hash=args_hash,
+                    preview=preview,
+                    status="PENDING",
+                    expires_at=expires_iso,
+                    decided_at=None,
+                    created_at=now_iso,
+                )
+                pending_args_json = json.dumps(canonical_args, ensure_ascii=False)
+                hitl_payload: dict[str, Any] = {
+                    "step": step_count,
+                    "approval": approval.model_dump(),
+                    "status_bar": status_bar.model_dump(),
+                }
                 async with self._db.write_tx() as conn:
+                    await conn.execute(
+                        """
+                        INSERT INTO hitl_approvals (
+                            id, run_id, source, tool_name, args_json, args_hash,
+                            preview_json, confirm_token_hash, status, expires_at,
+                            decided_at, created_at
+                        ) VALUES (?, ?, 'harness', ?, ?, ?, ?, NULL, 'PENDING', ?, NULL, ?);
+                        """,
+                        (
+                            approval_id,
+                            run_id,
+                            tc.name,
+                            pending_args_json,
+                            args_hash,
+                            json.dumps(preview, ensure_ascii=False),
+                            expires_iso,
+                            now_iso,
+                        ),
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO audit_logs (
+                            run_id, tool_name, risk_level, action, detail_json, created_at
+                        ) VALUES (?, ?, 'DANGEROUS', 'HITL_REQUIRED', ?, ?);
+                        """,
+                        (
+                            run_id,
+                            tc.name,
+                            json.dumps(
+                                {
+                                    "approval_id": approval_id,
+                                    "args": canonical_args,
+                                    "step": step_count,
+                                },
+                                ensure_ascii=False,
+                            ),
+                            now_iso,
+                        ),
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO run_steps (
+                            run_id, step_index, role, thought, tool_call_id, tool_name,
+                            tool_args_json, tool_result_raw, tool_result_compressed,
+                            status_bar_snapshot, created_at
+                        ) VALUES (?, ?, 'hitl_pause', ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            run_id,
+                            step_count,
+                            llm_res.content,
+                            tc.id,
+                            tc.name,
+                            pending_args_json,
+                            json.dumps(preview, ensure_ascii=False),
+                            f"等待人工审批 ({approval_id})",
+                            status_bar.render_xml(),
+                            now_iso,
+                        ),
+                    )
                     await conn.execute(
                         """
                         UPDATE runs
@@ -760,18 +877,26 @@ class ReActHarnessEngine:
                             tc.id,
                             tc.name,
                             pending_args_json,
-                            now,
+                            now_iso,
                             run_id,
                         ),
                     )
-                await self.emit_event(
-                    run_id,
-                    "hitl_required",
-                    {
-                        "step": step_count,
-                        "approval": approval.model_dump(),
-                        "status_bar": status_bar.model_dump(),
-                    },
+                    cur_ev = await conn.execute(
+                        """
+                        INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+                        VALUES (?, 'hitl_required', ?, ?);
+                        """,
+                        (run_id, json.dumps(hitl_payload, ensure_ascii=False), now_iso),
+                    )
+                    hitl_seq = int(cur_ev.lastrowid or 0)
+                self._bus.publish(
+                    RunEventRecord(
+                        seq=hitl_seq,
+                        run_id=run_id,
+                        event_type="hitl_required",
+                        payload=hitl_payload,
+                        created_at=now_iso,
+                    )
                 )
                 return
 
@@ -936,14 +1061,17 @@ class ReActHarnessEngine:
 
     async def _fail_run(self, run_id: str, error_msg: str, audit_action: str) -> None:
         now = datetime.now(BEIJING_TZ).isoformat()
-        await self._audit.log(
-            run_id=run_id,
-            tool_name="harness_loop",
-            risk_level="DANGEROUS",
-            action=audit_action,
-            detail={"error": error_msg},
-        )
+        fail_payload = {"error": error_msg, "code": audit_action}
+        # 同一事务内原子落库 FAILED 状态、failed 事件与审计日志，避免 SSE 竞态漏帧
         async with self._db.write_tx() as conn:
+            await conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    run_id, tool_name, risk_level, action, detail_json, created_at
+                ) VALUES (?, 'harness_loop', 'DANGEROUS', ?, ?, ?);
+                """,
+                (run_id, audit_action, json.dumps({"error": error_msg}, ensure_ascii=False), now),
+            )
             await conn.execute(
                 """
                 UPDATE runs
@@ -952,8 +1080,20 @@ class ReActHarnessEngine:
                 """,
                 (error_msg, now, run_id),
             )
-        await self.emit_event(
-            run_id,
-            "failed",
-            {"error": error_msg, "code": audit_action},
+            cur_ev = await conn.execute(
+                """
+                INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+                VALUES (?, 'failed', ?, ?);
+                """,
+                (run_id, json.dumps(fail_payload, ensure_ascii=False), now),
+            )
+            fail_seq = int(cur_ev.lastrowid or 0)
+        self._bus.publish(
+            RunEventRecord(
+                seq=fail_seq,
+                run_id=run_id,
+                event_type="failed",
+                payload=fail_payload,
+                created_at=now,
+            )
         )

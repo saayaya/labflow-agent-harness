@@ -160,3 +160,53 @@ async def test_live_client_single_flight_login_no_cookie_and_contract_parity() -
         assert exc_403.value.status_code == 403
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_client_connect_error_wrapped_and_concurrent_401_single_flight() -> None:
+    def offline_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    offline = LiveLabFlowClient(
+        base_url="http://127.0.0.1:39999",
+        email="agent@shu.edu.cn",
+        password="Agent123!",
+        transport=httpx.MockTransport(offline_handler),
+    )
+    try:
+        with pytest.raises(LabFlowError) as exc:
+            await offline.list_tasks()
+        assert exc.value.status_code == 503
+        assert exc.value.code == "UPSTREAM_UNREACHABLE"
+    finally:
+        await offline.close()
+
+    # 并发 2 个请求同时遇 401 TOKEN_EXPIRED -> 单飞刷新锁保证只重新登录 1 次
+    login_count = 0
+
+    def refresh_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal login_count
+        if request.url.path == "/api/v1/auth/login":
+            login_count += 1
+            return httpx.Response(200, json={"ok": True, "data": {"token": f"tok-{login_count}"}})
+        if request.headers.get("authorization") == "Bearer tok-1":
+            return httpx.Response(
+                401,
+                json={"ok": False, "error": {"code": "TOKEN_EXPIRED", "message": "expired"}},
+            )
+        return httpx.Response(200, json={"ok": True, "data": []})
+
+    client = LiveLabFlowClient(
+        base_url="http://127.0.0.1:3000",
+        email="agent@shu.edu.cn",
+        password="Agent123!",
+        transport=httpx.MockTransport(refresh_handler),
+    )
+    try:
+        await client._login()
+        assert login_count == 1
+        r1, r2 = await asyncio.gather(client.list_tasks(), client.list_tasks())
+        assert r1 == [] and r2 == []
+        assert login_count == 2  # 仅刷新 1 次，绝不触发 2 次并发登录
+    finally:
+        await client.close()

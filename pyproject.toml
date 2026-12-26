@@ -48,7 +48,6 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "S"]
 ignore = [
-    "S101", # pytest asserts
     "S105", # hardcoded token names / demo defaults
     "S106",
 ]
