@@ -112,6 +112,10 @@ class ReActHarnessEngine:
         self._audit = audit
         self._bus = event_bus
 
+    def set_llm_client(self, llm_client: LLMClient) -> None:
+        """热切换推理引擎实例（供控制台在线切换 Demo / OpenAI 兼容模型时调用）。"""
+        self._llm = llm_client
+
     async def emit_event(
         self,
         run_id: str,

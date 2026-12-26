@@ -25,14 +25,32 @@ def discover_workspace_dir() -> Path:
     return Path.cwd().resolve()
 
 
-def _validate_http_url(raw: str, field_name: str) -> str:
+BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "169.254.170.2",
+        "metadata.google.internal",
+        "metadata",
+    }
+)
+
+
+def validate_http_url(raw: str, field_name: str) -> str:
     cleaned = raw.strip().rstrip("/")
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"{field_name} 不允许包含换行或控制字符")
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"{field_name} 必须为合法的 http:// 或 https:// 地址")
     if parsed.username or parsed.password:
         raise ValueError(f"{field_name} 严禁在 URL 中内嵌用户名或密码")
+    host = (parsed.hostname or "").lower()
+    if host in BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"{field_name} 拒绝访问云元数据保留地址")
     return cleaned
+
+
+_validate_http_url = validate_http_url
 
 
 class Settings(BaseSettings):
