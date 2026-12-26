@@ -60,7 +60,7 @@ class Settings(BaseSettings):
     # Web 控制台与安全边界
     harness_host: str = "127.0.0.1"
     harness_port: int = Field(default=8000, ge=1, le=65535)
-    allowed_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
+    allowed_origins: str = ""
     harness_api_key: SecretStr = SecretStr("")
 
     # 方法论硬护栏与运行上限
@@ -115,7 +115,10 @@ class Settings(BaseSettings):
                 parsed = urlparse(cleaned)
                 if parsed.scheme in ("http", "https") and parsed.netloc:
                     origins.append(f"{parsed.scheme}://{parsed.netloc}")
-        return origins or [f"http://127.0.0.1:{self.harness_port}"]
+        return origins or [
+            f"http://127.0.0.1:{self.harness_port}",
+            f"http://localhost:{self.harness_port}",
+        ]
 
 
 @lru_cache(maxsize=1)

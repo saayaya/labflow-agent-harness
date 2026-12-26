@@ -82,7 +82,7 @@ async def test_health_csp_origin_guard_and_api_key(test_settings: Settings) -> N
             no_key = await c.post("/api/v1/runs", json={"prompt": "无密钥测试"})
             assert no_key.status_code == 401
 
-            # 5) 非 JSON 请求体与伪造子串 media type 均返回 415
+            # 5) 非 JSON 请求体与伪造子串 media type 均返回 415，超大 Content-Length 返回 413
             for bad_header in (
                 "application/x-www-form-urlencoded",
                 "text/plain; x=application/json",
@@ -93,6 +93,22 @@ async def test_health_csp_origin_guard_and_api_key(test_settings: Settings) -> N
                     content="prompt=form-csrf",
                 )
                 assert bad_ct.status_code == 415
+
+            too_big = await c.post(
+                "/api/v1/runs",
+                headers={
+                    "X-API-Key": "secret-ops-key",
+                    "Content-Type": "application/json",
+                    "Content-Length": str(2 * 1024 * 1024),
+                },
+                content="{}",
+            )
+            assert too_big.status_code == 413
+
+            # 6) 验证 HARNESS_PORT 变更时默认 ALLOWED_ORIGINS 自动跟随绑定端口
+            custom_port_cfg = test_settings.model_copy(update={"harness_port": 9090})
+            assert "http://127.0.0.1:9090" in custom_port_cfg.cors_origin_list
+            assert "http://localhost:9090" in custom_port_cfg.cors_origin_list
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -160,7 +161,9 @@ async def test_openai_compatible_client_enforces_single_tool_and_parses_calls() 
 
 
 @pytest.mark.asyncio
-async def test_openai_client_error_handling_and_symlink_guard(test_settings: Settings) -> None:
+async def test_openai_client_error_handling_and_symlink_guard(
+    test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def error_500(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text="internal failure")
 
@@ -211,9 +214,16 @@ async def test_openai_client_error_handling_and_symlink_guard(test_settings: Set
     finally:
         await c_bad.close()
 
-    # 校验常规路径合法，且若运行环境允许创建符号链接则严禁通过符号链接逃逸或读取 .env
+    # 校验常规路径合法，且验证 Fail-Closed 拦截符号链接与 Windows NTFS 目录联接点（Junction）
     ws = test_settings.workspace_dir
     check_no_symlink_components(ws / "memory" / "USER.md", ws)
+
+    # 通过 monkeypatch 模拟 Windows NTFS Junction，确保在任意平台与权限下均可靠回归验证
+    monkeypatch.setattr(Path, "is_junction", lambda self: self.name == "references", raising=False)
+    loader = SkillLoader(ws / "skills")
+    with pytest.raises(ValueError, match="联接点|符号链接"):
+        loader.load_skill("weekly-standup", reference_file="template.md")
+
     secret_env = ws / ".env"
     secret_env.write_text("LLM_API_KEY=sk-never-leak\n", encoding="utf-8")
     link_path = ws / "memory" / "leak_link.md"

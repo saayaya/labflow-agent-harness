@@ -56,6 +56,7 @@ class SkillLoader:
     """严格防路径穿越与 Windows 保留名绕过的 Skills 加载器。"""
 
     def __init__(self, skills_dir: Path) -> None:
+        self._skills_dir_raw = skills_dir
         self._skills_dir = skills_dir.resolve()
 
     def _validate_skill_name(self, name: str) -> str:
@@ -65,11 +66,10 @@ class SkillLoader:
         return cleaned
 
     def _safe_resolve_file(self, base: Path, relative: Path) -> Path:
-        base_resolved = base.resolve()
         raw_target = base / relative
-        check_no_symlink_components(raw_target, base_resolved)
+        check_no_symlink_components(raw_target, self._skills_dir_raw)
         target = raw_target.resolve()
-        if not target.is_relative_to(base_resolved):
+        if not target.is_relative_to(self._skills_dir):
             raise ValueError("检测到非法技能路径穿越")
         if not target.is_file():
             raise FileNotFoundError(f"目标技能文件不存在或不允许访问: {relative}")
@@ -77,12 +77,16 @@ class SkillLoader:
 
     def list_l1_catalog(self) -> list[SkillCatalogItem]:
         """L1 层：仅读取每个技能的 YAML frontmatter，实现最低 Token 常驻目录。"""
-        if not self._skills_dir.is_dir():
+        try:
+            check_no_symlink_components(self._skills_dir_raw, self._skills_dir_raw)
+        except ValueError:
+            return []
+        if not self._skills_dir_raw.is_dir():
             return []
         items: list[SkillCatalogItem] = []
-        for entry in sorted(self._skills_dir.iterdir()):
+        for entry in sorted(self._skills_dir_raw.iterdir()):
             try:
-                check_no_symlink_components(entry, self._skills_dir)
+                check_no_symlink_components(entry, self._skills_dir_raw)
             except ValueError:
                 continue
             if not entry.is_dir():
@@ -92,10 +96,10 @@ class SkillLoader:
                 continue
             skill_md = entry / "SKILL.md"
             try:
-                check_no_symlink_components(skill_md, self._skills_dir)
+                check_no_symlink_components(skill_md, self._skills_dir_raw)
             except ValueError:
                 continue
-            if not skill_md.is_file():
+            if not skill_md.is_file() or not skill_md.resolve().is_relative_to(self._skills_dir):
                 continue
 
             raw_text = skill_md.read_text(encoding="utf-8")
@@ -114,7 +118,7 @@ class SkillLoader:
                     ):
                         ref_path = entry / "references" / r_name
                         try:
-                            check_no_symlink_components(ref_path, self._skills_dir)
+                            check_no_symlink_components(ref_path, self._skills_dir_raw)
                         except ValueError:
                             continue
                         if ref_path.is_file() and ref_path.resolve().is_relative_to(
@@ -146,18 +150,23 @@ class SkillLoader:
     ) -> SkillLoadResult:
         """按需加载 L2（SKILL.md）或 L3（references/<file>.md）。"""
         safe_name = self._validate_skill_name(skill_name)
-        raw_skill_dir = self._skills_dir / safe_name
-        check_no_symlink_components(raw_skill_dir, self._skills_dir)
+        raw_skill_dir = self._skills_dir_raw / safe_name
+        check_no_symlink_components(raw_skill_dir, self._skills_dir_raw)
         skill_dir = raw_skill_dir.resolve()
         if not skill_dir.is_relative_to(self._skills_dir) or not skill_dir.is_dir():
             raise FileNotFoundError(f"技能不存在: {safe_name}")
 
-        skill_md_path = self._safe_resolve_file(skill_dir, Path("SKILL.md"))
+        skill_md_path = self._safe_resolve_file(raw_skill_dir, Path("SKILL.md"))
         raw_md = skill_md_path.read_text(encoding="utf-8")
         meta, _ = _parse_frontmatter(raw_md)
         raw_refs = meta.get("references")
         available_refs = (
-            [str(r).strip() for r in raw_refs if SAFE_REF_FILE_RE.match(str(r).strip())]
+            [
+                str(r).strip()
+                for r in raw_refs
+                if SAFE_REF_FILE_RE.match(str(r).strip())
+                and Path(str(r).strip()).stem.lower() not in WINDOWS_RESERVED_NAMES
+            ]
             if isinstance(raw_refs, list)
             else []
         )
@@ -179,7 +188,7 @@ class SkillLoader:
             raise ValueError(
                 "reference_file 仅允许安全纯文件名（如 template.md），严禁路径分隔符或系统保留名"
             )
-        ref_path = self._safe_resolve_file(skill_dir / "references", Path(clean_ref))
+        ref_path = self._safe_resolve_file(raw_skill_dir / "references", Path(clean_ref))
         ref_text = ref_path.read_text(encoding="utf-8")
         return SkillLoadResult(
             name=safe_name,

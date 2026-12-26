@@ -127,7 +127,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "serve":
         cfg = get_settings()
         host = args.host or cfg.harness_host
-        port = args.port or cfg.harness_port
+        port = args.port if args.port is not None else cfg.harness_port
+        if not (1 <= port <= 65535):
+            print(f"[参数错误] 端口必须在 1-65535 之间，收到: {port}", file=sys.stderr)
+            raise SystemExit(2)
         if port != cfg.harness_port:
             origins = list(cfg.cors_origin_list)
             for candidate in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):

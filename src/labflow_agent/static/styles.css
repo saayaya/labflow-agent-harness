@@ -14,7 +14,7 @@
   --emerald-soft: #ecfdf5;
   --amber: #92400e;
   --amber-soft: #fffbeb;
-  --amber-border: #d97706;
+  --amber-border: #b45309;
   --danger: #b91c1c;
   --danger-soft: #fef2f2;
   --danger-border: #dc2626;
@@ -271,7 +271,7 @@ body {
 
 .scenario-btn-warn {
   color: var(--amber);
-  border-color: #d97706;
+  border-color: #b45309;
   background: var(--amber-soft);
 }
 
