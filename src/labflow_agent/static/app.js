@@ -1,0 +1,840 @@
+/* LabFlow Agent Harness Web Console
+ * 安全铁律：全文件严格零 innerHTML / outerHTML / insertAdjacentHTML / eval，
+ * 所有文本与 Markdown 均经由 document.createElement + textContent 安全构造。
+ */
+(() => {
+  "use strict";
+
+  const state = {
+    activeRunId: null,
+    lastSeq: 0,
+    eventSource: null,
+    mcpConfigText: "",
+  };
+
+  const els = {
+    pillLlm: document.getElementById("pill-llm"),
+    pillLabflow: document.getElementById("pill-labflow"),
+    pillTokens: document.getElementById("pill-tokens"),
+    historySelect: document.getElementById("run-history-select"),
+    chatFeed: document.getElementById("chat-feed"),
+    promptForm: document.getElementById("prompt-form"),
+    promptInput: document.getElementById("prompt-input"),
+    sendBtn: document.getElementById("send-btn"),
+    runStateIndicator: document.getElementById("run-state-indicator"),
+    telemetryTime: document.getElementById("telemetry-time"),
+    telemetryStep: document.getElementById("telemetry-step"),
+    telemetryBudget: document.getElementById("telemetry-budget"),
+    telemetrySkills: document.getElementById("telemetry-skills"),
+    telemetryNonce: document.getElementById("telemetry-nonce"),
+    traceList: document.getElementById("trace-list"),
+    skillsSavedBadge: document.getElementById("skills-saved-badge"),
+    skillsTokenCaption: document.getElementById("skills-token-caption"),
+    skillsTokenProgress: document.getElementById("skills-token-progress"),
+    skillsCatalog: document.getElementById("skills-catalog"),
+    skillPreview: document.getElementById("skill-preview"),
+    wikiSearchForm: document.getElementById("wiki-search-form"),
+    wikiSearchInput: document.getElementById("wiki-search-input"),
+    wikiResetBtn: document.getElementById("wiki-reset-btn"),
+    wikiList: document.getElementById("wiki-list"),
+    wikiDetail: document.getElementById("wiki-detail"),
+    mcpPendingBox: document.getElementById("mcp-pending-box"),
+    auditList: document.getElementById("audit-list"),
+    refreshAuditBtn: document.getElementById("refresh-audit-btn"),
+    mcpConfigPre: document.getElementById("mcp-config-pre"),
+    copyMcpBtn: document.getElementById("copy-mcp-btn"),
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  async function apiFetch(url, options = {}) {
+    const opts = {
+      method: options.method || "GET",
+      headers: { Accept: "application/json", ...(options.headers || {}) },
+    };
+    if (options.body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(options.body);
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json().catch(() => ({ ok: false, error: { message: "响应解析失败" } }));
+    if (!res.ok || data.ok === false) {
+      const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return data.data;
+  }
+
+  // 安全行内 Markdown 渲染（仅支持 **加粗**、`代码`、[链接](https?://...)）
+  function appendInlineMarkdown(parent, line) {
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRe.exec(line)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(document.createTextNode(line.slice(lastIndex, match.index)));
+      }
+      const token = match[0];
+      if (token.startsWith("**") && token.endsWith("**")) {
+        parent.appendChild(el("strong", "", token.slice(2, -2)));
+      } else if (token.startsWith("`") && token.endsWith("`")) {
+        parent.appendChild(el("code", "md-inline-code", token.slice(1, -1)));
+      } else if (token.startsWith("[")) {
+        const labelEnd = token.indexOf("](");
+        const label = token.slice(1, labelEnd);
+        const href = match[2] || "";
+        if (/^https?:\/\//i.test(href)) {
+          const link = el("a", "md-link", label);
+          link.href = href;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          parent.appendChild(link);
+        } else {
+          parent.appendChild(document.createTextNode(label));
+        }
+      }
+      lastIndex = tokenRe.lastIndex;
+    }
+    if (lastIndex < line.length) {
+      parent.appendChild(document.createTextNode(line.slice(lastIndex)));
+    }
+  }
+
+  // 安全块级 Markdown 渲染（零 innerHTML）
+  function renderSafeMarkdown(text) {
+    const container = el("div", "md-body");
+    const lines = String(text || "").split(/\r?\n/);
+    let ul = null;
+    let inCode = false;
+    let codeBuf = [];
+
+    function flushList() {
+      if (ul) {
+        container.appendChild(ul);
+        ul = null;
+      }
+    }
+
+    for (const rawLine of lines) {
+      if (rawLine.trim().startsWith("```")) {
+        flushList();
+        if (!inCode) {
+          inCode = true;
+          codeBuf = [];
+        } else {
+          container.appendChild(el("pre", "code-block", codeBuf.join("\n")));
+          inCode = false;
+          codeBuf = [];
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(rawLine);
+        continue;
+      }
+
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        flushList();
+        continue;
+      }
+      if (trimmed.startsWith("### ")) {
+        flushList();
+        const h3 = el("h3");
+        appendInlineMarkdown(h3, trimmed.slice(4));
+        container.appendChild(h3);
+      } else if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
+        flushList();
+        const h2 = el("h2");
+        appendInlineMarkdown(h2, trimmed.replace(/^#+\s+/, ""));
+        container.appendChild(h2);
+      } else if (trimmed.startsWith("> ")) {
+        flushList();
+        const bq = el("blockquote");
+        appendInlineMarkdown(bq, trimmed.slice(2));
+        container.appendChild(bq);
+      } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+        if (!ul) ul = el("ul");
+        const li = el("li");
+        appendInlineMarkdown(li, trimmed.slice(2));
+        ul.appendChild(li);
+      } else {
+        flushList();
+        const p = el("p");
+        appendInlineMarkdown(p, trimmed);
+        container.appendChild(p);
+      }
+    }
+    flushList();
+    if (inCode && codeBuf.length > 0) {
+      container.appendChild(el("pre", "code-block", codeBuf.join("\n")));
+    }
+    return container;
+  }
+
+  function riskBadgeClass(level) {
+    if (level === "DANGEROUS") return "badge badge-dangerous";
+    if (level === "WRITE") return "badge badge-write";
+    return "badge badge-read";
+  }
+
+  function updateStatusBar(bar, nonce) {
+    if (nonce) {
+      els.telemetryNonce.textContent = nonce;
+    }
+    if (!bar) return;
+    els.telemetryStep.textContent = `${bar.step} / ${bar.max_steps}`;
+    els.telemetryBudget.textContent = String(bar.remaining_budget);
+    const skills = Array.isArray(bar.loaded_skills) && bar.loaded_skills.length > 0
+      ? bar.loaded_skills.join(", ")
+      : "未加载（仅 L1）";
+    els.telemetrySkills.textContent = skills;
+    els.telemetryTime.textContent = bar.now_beijing || "";
+  }
+
+  function appendChatCard(role, title, content, isMarkdown = false) {
+    const card = el("article", `msg-card ${role === "user" ? "msg-user" : "msg-assistant"}`);
+    const meta = el("div", "msg-meta");
+    meta.appendChild(el("span", "", title));
+    meta.appendChild(el("span", "mono-muted", new Date().toLocaleTimeString("zh-CN")));
+    card.appendChild(meta);
+    if (isMarkdown) {
+      card.appendChild(renderSafeMarkdown(content));
+    } else {
+      card.appendChild(el("p", "", content));
+    }
+    els.chatFeed.appendChild(card);
+    els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
+    return card;
+  }
+
+  function appendSecurityAlert(payload) {
+    const card = el("div", "alert-card");
+    card.setAttribute("role", "alert");
+    card.appendChild(
+      el("h4", "alert-title", `🚨 安全护栏告警：${payload.alert || "PROMPT_INJECTION_SUSPECTED"}`)
+    );
+    const patterns = Array.isArray(payload.patterns) ? payload.patterns.join(", ") : "";
+    card.appendChild(
+      el(
+        "p",
+        "alert-desc",
+        `${payload.message || "检测到疑似间接提示注入载荷"}（命中规则：${patterns}；来源工具：${payload.tool_name || "-"}）`
+      )
+    );
+    els.chatFeed.appendChild(card);
+    els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
+  }
+
+  function appendHitlCard(runId, approval, alreadyDecidedStatus = null) {
+    const existing = document.getElementById(`hitl-${approval.id}`);
+    if (existing) return;
+
+    const card = el("section", "hitl-card");
+    card.id = `hitl-${approval.id}`;
+    card.setAttribute("role", "alert");
+
+    const header = el("div", "hitl-header");
+    header.appendChild(el("h4", "hitl-title", "🛡️ HITL 高危操作硬拦截 — 等待人工审批"));
+    header.appendChild(el("span", "badge badge-dangerous", `DANGEROUS · ${approval.tool_name}`));
+    card.appendChild(header);
+
+    const preview = approval.preview || {};
+    const dl = el("dl", "hitl-kv");
+    const pairs = [
+      ["审批单 ID", approval.id],
+      ["目标任务", `#${preview.task_id ?? approval.args?.task_id ?? "-"} ${preview.title || ""}`],
+      ["课题组 / 创建人", `${preview.team_code || "-"} / ${preview.creator_name || "-"}`],
+      ["申请原因", preview.reason || approval.args?.reason || "未提供"],
+      ["风险说明", preview.warning || "不可逆删除操作，必须由人类确认。"],
+      ["过期时间", String(approval.expires_at || "").slice(0, 19)],
+    ];
+    for (const [k, v] of pairs) {
+      dl.appendChild(el("dt", "", k));
+      dl.appendChild(el("dd", "", v));
+    }
+    card.appendChild(dl);
+
+    const actions = el("div", "hitl-actions");
+    const statusFinal = alreadyDecidedStatus || (approval.status !== "PENDING" ? approval.status : null);
+
+    if (statusFinal) {
+      actions.appendChild(el("span", "hitl-decided-note", `审批状态：${statusFinal}`));
+    } else {
+      const approveBtn = el("button", "btn btn-approve", "✓ 批准执行删除");
+      approveBtn.type = "button";
+      const rejectBtn = el("button", "btn btn-danger", "✕ 拒绝拦截");
+      rejectBtn.type = "button";
+
+      async function submitDecision(approve) {
+        approveBtn.disabled = true;
+        rejectBtn.disabled = true;
+        els.runStateIndicator.textContent = approve ? "已批准，正在从检查点续跑…" : "已拒绝，正在安全收尾…";
+        try {
+          const endpoint = approve ? "approve" : "reject";
+          await apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}/${endpoint}`, {
+            method: "POST",
+            body: { approval_id: approval.id },
+          });
+          clearNode(actions);
+          actions.appendChild(
+            el("span", "hitl-decided-note", approve ? "✓ 人类已批准（执行续跑中）" : "✕ 人类已拒绝（目标已保护）")
+          );
+          refreshAudit();
+        } catch (err) {
+          approveBtn.disabled = false;
+          rejectBtn.disabled = false;
+          els.runStateIndicator.textContent = `审批提交失败：${err.message}`;
+        }
+      }
+
+      approveBtn.addEventListener("click", () => submitDecision(true));
+      rejectBtn.addEventListener("click", () => submitDecision(false));
+      actions.appendChild(approveBtn);
+      actions.appendChild(rejectBtn);
+    }
+
+    card.appendChild(actions);
+    els.chatFeed.appendChild(card);
+    els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
+  }
+
+  function appendTraceCard(title, riskLevel, thought, payloadObj) {
+    const card = el("div", "trace-step");
+    const top = el("div", "trace-step-header");
+    top.appendChild(el("strong", "", title));
+    top.appendChild(el("span", riskBadgeClass(riskLevel), riskLevel));
+    card.appendChild(top);
+    if (thought) {
+      card.appendChild(el("p", "trace-thought", thought));
+    }
+    if (payloadObj !== undefined && payloadObj !== null) {
+      const text = typeof payloadObj === "string"
+        ? payloadObj
+        : JSON.stringify(payloadObj, null, 2);
+      card.appendChild(el("pre", "code-block", text));
+    }
+    els.traceList.appendChild(card);
+    els.traceList.scrollTop = els.traceList.scrollHeight;
+  }
+
+  function closeStream() {
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+  }
+
+  function connectStream(runId) {
+    closeStream();
+    const url = `/api/v1/runs/${encodeURIComponent(runId)}/stream?after_seq=${state.lastSeq}`;
+    const es = new EventSource(url);
+    state.eventSource = es;
+
+    const handleEvent = (raw) => {
+      let envelope;
+      try {
+        envelope = JSON.parse(raw.data);
+      } catch {
+        return;
+      }
+      if (envelope.seq <= state.lastSeq) return;
+      state.lastSeq = envelope.seq;
+      const type = envelope.event_type;
+      const p = envelope.payload || {};
+
+      if (type === "run_started") {
+        updateStatusBar(null, p.untrusted_nonce);
+        els.runStateIndicator.textContent = `运行中（${p.model || "demo"}）`;
+      } else if (type === "tool_call") {
+        updateStatusBar(p.status_bar);
+        appendTraceCard(
+          `Step ${p.step} · 调用 ${p.tool_name}`,
+          p.risk_level || "READ",
+          p.thought || "",
+          p.args
+        );
+      } else if (type === "security_alert") {
+        appendSecurityAlert(p);
+        appendTraceCard(
+          `Step ${p.step} · 安全告警 ${p.alert}`,
+          "DANGEROUS",
+          p.message || "",
+          { patterns: p.patterns, tool: p.tool_name }
+        );
+      } else if (type === "tool_result") {
+        updateStatusBar(p.status_bar);
+        appendTraceCard(
+          `Step ${p.step} · 观测返回 ${p.tool_name}`,
+          p.risk_level || "READ",
+          p.injection_detected ? "⚠️ 已触发提示注入隔离告警并封装进 Nonce 数据笼" : "已封装进不可信数据笼并压缩",
+          p.result_preview
+        );
+      } else if (type === "hitl_required") {
+        updateStatusBar(p.status_bar);
+        els.runStateIndicator.textContent = "已暂停：等待人工审批（HITL）";
+        if (p.approval) {
+          appendHitlCard(runId, p.approval);
+        }
+        refreshAudit();
+      } else if (type === "hitl_decided") {
+        els.runStateIndicator.textContent = p.approved ? "人类已批准，继续执行中…" : "人类已拒绝，生成报告中…";
+      } else if (type === "completed") {
+        updateStatusBar(p.status_bar);
+        appendChatCard("assistant", `LabFlow Agent（共 ${p.step} 步）`, p.final_answer || "", true);
+        els.runStateIndicator.textContent = "已完成";
+        els.sendBtn.disabled = false;
+        closeStream();
+        refreshAllPanels();
+      } else if (type === "failed") {
+        appendSecurityAlert({
+          alert: p.code || "RUN_FAILED",
+          message: p.error || "运行失败",
+          patterns: [p.code || "FAILED"],
+          tool_name: "harness_loop",
+        });
+        els.runStateIndicator.textContent = "已中止";
+        els.sendBtn.disabled = false;
+        closeStream();
+        refreshAllPanels();
+      }
+    };
+
+    for (const evName of [
+      "run_started",
+      "tool_call",
+      "tool_result",
+      "security_alert",
+      "hitl_required",
+      "hitl_decided",
+      "step_error",
+      "completed",
+      "failed",
+    ]) {
+      es.addEventListener(evName, handleEvent);
+    }
+
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED) {
+        els.sendBtn.disabled = false;
+      }
+    };
+  }
+
+  async function startPromptRun(promptText) {
+    const clean = promptText.trim();
+    if (!clean) return;
+    closeStream();
+    state.lastSeq = 0;
+    els.sendBtn.disabled = true;
+    els.runStateIndicator.textContent = "正在创建运行…";
+
+    clearNode(els.chatFeed);
+    clearNode(els.traceList);
+    appendChatCard("user", "你（操作者）", clean, false);
+
+    try {
+      const summary = await apiFetch("/api/v1/runs", {
+        method: "POST",
+        body: { prompt: clean, session_id: "web-console" },
+      });
+      state.activeRunId = summary.id;
+      connectStream(summary.id);
+      refreshRunHistory(summary.id);
+    } catch (err) {
+      els.runStateIndicator.textContent = `启动失败：${err.message}`;
+      els.sendBtn.disabled = false;
+    }
+  }
+
+  async function loadHistoricalRun(runId) {
+    if (!runId) return;
+    closeStream();
+    try {
+      const detail = await apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}`);
+      state.activeRunId = detail.id;
+      state.lastSeq = 0;
+      clearNode(els.chatFeed);
+      clearNode(els.traceList);
+
+      appendChatCard("user", `历史运行 · ${detail.id}`, detail.user_prompt, false);
+      updateStatusBar(
+        {
+          step: detail.step_count,
+          max_steps: detail.max_steps,
+          remaining_budget: Math.max(0, detail.max_steps - detail.step_count),
+          loaded_skills: detail.loaded_skills,
+          now_beijing: String(detail.updated_at || "").slice(0, 19),
+        },
+        "--"
+      );
+
+      for (const s of detail.steps || []) {
+        if (s.tool_name) {
+          appendTraceCard(
+            `Step ${s.step_index} · ${s.tool_name}`,
+            s.role === "hitl_pause" ? "DANGEROUS" : "READ",
+            s.thought || "",
+            s.tool_result_compressed || s.tool_args
+          );
+        }
+      }
+
+      if (detail.pending_approval) {
+        appendHitlCard(detail.id, detail.pending_approval);
+      }
+      if (detail.final_answer) {
+        appendChatCard("assistant", `LabFlow Agent（${detail.status}）`, detail.final_answer, true);
+      } else if (detail.error_msg) {
+        appendSecurityAlert({ alert: "RUN_FAILED", message: detail.error_msg, patterns: [detail.status] });
+      }
+      els.runStateIndicator.textContent = `状态：${detail.status}`;
+      if (detail.status === "RUNNING" || detail.status === "WAITING_APPROVAL") {
+        connectStream(detail.id);
+      }
+    } catch (err) {
+      els.runStateIndicator.textContent = `加载失败：${err.message}`;
+    }
+  }
+
+  async function refreshHealth() {
+    try {
+      const h = await apiFetch("/api/v1/health");
+      els.pillLlm.textContent = `LLM: ${h.llm_mode} (${h.llm_model})`;
+      els.pillLlm.className = "pill pill-ok";
+      const lfStatus = h.labflow_upstream && h.labflow_upstream.reachable ? "已连通" : "未连接";
+      els.pillLabflow.textContent = `LabFlow: ${h.labflow_mode} · ${lfStatus}`;
+      els.pillLabflow.className = "pill pill-ok";
+      const saved = h.skills_tokens ? h.skills_tokens.saved : 0;
+      els.pillTokens.textContent = `Skills L1 节省 ${saved} Tokens`;
+    } catch {
+      els.pillLlm.textContent = "健康检查失败";
+    }
+  }
+
+  async function refreshRunHistory(selectedId = null) {
+    try {
+      const runs = await apiFetch("/api/v1/runs?limit=20");
+      clearNode(els.historySelect);
+      const placeholder = el("option", "", runs.length ? `历史运行（共 ${runs.length} 条）` : "历史运行（暂无）");
+      placeholder.value = "";
+      els.historySelect.appendChild(placeholder);
+      for (const r of runs) {
+        const opt = el("option", "", `[${r.status}] ${r.user_prompt.slice(0, 22)}`);
+        opt.value = r.id;
+        if (selectedId && r.id === selectedId) opt.selected = true;
+        els.historySelect.appendChild(opt);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  async function refreshSkills() {
+    try {
+      const data = await apiFetch("/api/v1/skills");
+      const m = data.metrics || { l1_tokens: 0, full_tokens: 1, saved_tokens: 0, saved_percent: 0 };
+      els.skillsSavedBadge.textContent = `节省 ${m.saved_percent}% (${m.saved_tokens} Tokens)`;
+      els.skillsTokenCaption.textContent =
+        `L1 常驻目录仅消耗 ${m.l1_tokens} Tokens（若全量灌入 L2+L3 需 ${m.full_tokens} Tokens）`;
+      els.skillsTokenProgress.max = Math.max(1, m.full_tokens);
+      els.skillsTokenProgress.value = m.l1_tokens;
+
+      clearNode(els.skillsCatalog);
+      for (const skill of data.skills || []) {
+        const card = el("div", "item-card");
+        const top = el("div", "item-card-top");
+        top.appendChild(el("h3", "item-title", `${skill.name} · ${skill.title}`));
+        top.appendChild(el("span", "badge badge-read", `L1 ${skill.l1_tokens} / 全量 ${skill.total_tokens} tok`));
+        card.appendChild(top);
+        card.appendChild(el("p", "item-desc", skill.when_to_use));
+
+        const btnRow = el("div", "btn-row");
+        const l2Btn = el("button", "btn btn-secondary btn-sm", "按需查看 L2 SKILL.md");
+        l2Btn.type = "button";
+        l2Btn.addEventListener("click", () => inspectSkill(skill.name, null));
+        btnRow.appendChild(l2Btn);
+
+        for (const ref of skill.references || []) {
+          const l3Btn = el("button", "btn btn-ghost btn-sm", `L3: ${ref}`);
+          l3Btn.type = "button";
+          l3Btn.addEventListener("click", () => inspectSkill(skill.name, ref));
+          btnRow.appendChild(l3Btn);
+        }
+        card.appendChild(btnRow);
+        els.skillsCatalog.appendChild(card);
+      }
+    } catch (err) {
+      clearNode(els.skillsCatalog);
+      els.skillsCatalog.appendChild(el("p", "muted-note", `加载技能失败：${err.message}`));
+    }
+  }
+
+  async function inspectSkill(name, ref) {
+    clearNode(els.skillPreview);
+    els.skillPreview.appendChild(el("p", "muted-note", "正在按需加载技能正文…"));
+    try {
+      const qs = ref ? `?ref=${encodeURIComponent(ref)}` : "";
+      const loaded = await apiFetch(`/api/v1/skills/${encodeURIComponent(name)}${qs}`);
+      clearNode(els.skillPreview);
+      const header = el("div", "telemetry-header");
+      header.appendChild(
+        el("span", "telemetry-label", `${loaded.name} · ${loaded.level}${loaded.reference_file ? " / " + loaded.reference_file : ""}`)
+      );
+      header.appendChild(el("span", "badge badge-write", `${loaded.tokens} Tokens`));
+      els.skillPreview.appendChild(header);
+      els.skillPreview.appendChild(renderSafeMarkdown(loaded.content));
+    } catch (err) {
+      clearNode(els.skillPreview);
+      els.skillPreview.appendChild(el("p", "muted-note", `加载失败：${err.message}`));
+    }
+  }
+
+  function renderWikiItems(items) {
+    clearNode(els.wikiList);
+    if (!items || items.length === 0) {
+      els.wikiList.appendChild(el("p", "muted-note", "未检索到匹配的知识库文档。"));
+      return;
+    }
+    for (const item of items) {
+      const card = el("div", "item-card");
+      const top = el("div", "item-card-top");
+      top.appendChild(el("h3", "item-title", item.title));
+      const badges = el("div", "btn-row");
+      badges.appendChild(el("span", item.source_type === "wiki" ? "badge badge-write" : "badge badge-read", item.source_type));
+      if (item.has_conflict) {
+        badges.appendChild(el("span", "badge badge-dangerous", "⚠️ 含事实冲突"));
+      }
+      top.appendChild(badges);
+      card.appendChild(top);
+      card.appendChild(el("p", "item-desc", item.snippet || item.excerpt || ""));
+
+      const btnRow = el("div", "btn-row");
+      const viewBtn = el("button", "btn btn-secondary btn-sm", `查看正文 (${item.slug})`);
+      viewBtn.type = "button";
+      viewBtn.addEventListener("click", () => loadWikiDetail(item.slug));
+      btnRow.appendChild(viewBtn);
+      card.appendChild(btnRow);
+      els.wikiList.appendChild(card);
+    }
+  }
+
+  async function refreshWiki() {
+    try {
+      const data = await apiFetch("/api/v1/wiki");
+      renderWikiItems(data.docs || []);
+    } catch (err) {
+      clearNode(els.wikiList);
+      els.wikiList.appendChild(el("p", "muted-note", `加载 Wiki 失败：${err.message}`));
+    }
+  }
+
+  async function loadWikiDetail(slug) {
+    clearNode(els.wikiDetail);
+    els.wikiDetail.appendChild(el("p", "muted-note", "正在读取文档正文…"));
+    try {
+      const doc = await apiFetch(`/api/v1/wiki/${encodeURIComponent(slug)}`);
+      clearNode(els.wikiDetail);
+      const top = el("div", "telemetry-header");
+      top.appendChild(el("span", "telemetry-label", `${doc.title} (${doc.slug})`));
+      if (doc.has_conflict) {
+        top.appendChild(el("span", "badge badge-dangerous", "CONFLICT 待人工裁决"));
+      }
+      els.wikiDetail.appendChild(top);
+      els.wikiDetail.appendChild(renderSafeMarkdown(doc.body));
+    } catch (err) {
+      clearNode(els.wikiDetail);
+      els.wikiDetail.appendChild(el("p", "muted-note", `读取失败：${err.message}`));
+    }
+  }
+
+  async function refreshAudit() {
+    try {
+      const data = await apiFetch("/api/v1/audit?limit=40");
+      clearNode(els.mcpPendingBox);
+      const mcpPending = (data.approvals || []).filter(
+        (a) => a.source === "mcp_stdio" && a.status === "PENDING"
+      );
+      for (const apr of mcpPending) {
+        const card = el("div", "hitl-card");
+        card.appendChild(el("h4", "hitl-title", `外部 MCP 待审批单：${apr.id}`));
+        card.appendChild(el("p", "item-desc", `${apr.tool_name} · ${JSON.stringify(apr.args)}`));
+        const issueBtn = el("button", "btn btn-approve btn-sm", "签发一次性 confirm_token");
+        issueBtn.type = "button";
+        issueBtn.addEventListener("click", async () => {
+          issueBtn.disabled = true;
+          try {
+            const res = await apiFetch(`/api/v1/approvals/${encodeURIComponent(apr.id)}/issue-token`, {
+              method: "POST",
+            });
+            card.appendChild(el("pre", "code-block", `confirm_token: ${res.confirm_token}`));
+          } catch (err) {
+            card.appendChild(el("p", "alert-desc", `签发失败：${err.message}`));
+          }
+        });
+        card.appendChild(issueBtn);
+        els.mcpPendingBox.appendChild(card);
+      }
+
+      clearNode(els.auditList);
+      const logs = data.logs || [];
+      if (logs.length === 0) {
+        els.auditList.appendChild(el("p", "muted-note", "暂无安全审计日志。"));
+      }
+      for (const entry of logs) {
+        const card = el("div", "item-card");
+        const top = el("div", "item-card-top");
+        top.appendChild(el("strong", "", `${entry.action} · ${entry.tool_name}`));
+        top.appendChild(el("span", riskBadgeClass(entry.risk_level), entry.risk_level));
+        card.appendChild(top);
+        card.appendChild(
+          el("p", "mono-muted", `${String(entry.created_at || "").slice(0, 19)} · ${JSON.stringify(entry.detail)}`)
+        );
+        els.auditList.appendChild(card);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  async function refreshMcpConfig() {
+    try {
+      const data = await apiFetch("/api/v1/mcp-config");
+      state.mcpConfigText = JSON.stringify(data.config_json, null, 2);
+      els.mcpConfigPre.textContent = state.mcpConfigText;
+    } catch {
+      els.mcpConfigPre.textContent = "无法加载 MCP 配置模板";
+    }
+  }
+
+  function refreshAllPanels() {
+    refreshHealth();
+    refreshRunHistory(state.activeRunId);
+    refreshWiki();
+    refreshAudit();
+  }
+
+  // Tab 切换与键盘左右键无障碍导航
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+  const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+
+  function activateTab(targetTab) {
+    for (const t of tabs) {
+      const selected = t === targetTab;
+      t.classList.toggle("is-active", selected);
+      t.setAttribute("aria-selected", selected ? "true" : "false");
+      t.tabIndex = selected ? 0 : -1;
+    }
+    const targetPanelId = targetTab.getAttribute("aria-controls");
+    for (const p of panels) {
+      p.classList.toggle("is-hidden", p.id !== targetPanelId);
+    }
+    if (targetPanelId === "panel-skills") refreshSkills();
+    if (targetPanelId === "panel-wiki") refreshWiki();
+    if (targetPanelId === "panel-audit") refreshAudit();
+  }
+
+  tabs.forEach((tab, idx) => {
+    tab.addEventListener("click", () => activateTab(tab));
+    tab.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        const next = tabs[(idx + 1) % tabs.length];
+        activateTab(next);
+        next.focus();
+      } else if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+        activateTab(prev);
+        prev.focus();
+      }
+    });
+  });
+
+  // 快捷场景按钮
+  document.querySelectorAll(".scenario-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const prompt = btn.getAttribute("data-prompt") || "";
+      els.promptInput.value = prompt;
+      startPromptRun(prompt);
+    });
+  });
+
+  // 表单提交与 Enter 快捷发送
+  els.promptForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    startPromptRun(els.promptInput.value);
+  });
+
+  els.promptInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      startPromptRun(els.promptInput.value);
+    }
+  });
+
+  els.historySelect.addEventListener("change", () => {
+    if (els.historySelect.value) {
+      loadHistoricalRun(els.historySelect.value);
+    }
+  });
+
+  // Wiki 搜索
+  els.wikiSearchForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const q = els.wikiSearchInput.value.trim();
+    if (!q) {
+      refreshWiki();
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/v1/wiki/search", {
+        method: "POST",
+        body: { query: q, top_k: 8 },
+      });
+      renderWikiItems(res.hits || []);
+    } catch (err) {
+      clearNode(els.wikiList);
+      els.wikiList.appendChild(el("p", "muted-note", `检索失败：${err.message}`));
+    }
+  });
+
+  els.wikiResetBtn.addEventListener("click", () => {
+    els.wikiSearchInput.value = "";
+    refreshWiki();
+  });
+
+  els.refreshAuditBtn.addEventListener("click", () => refreshAudit());
+
+  els.copyMcpBtn.addEventListener("click", async () => {
+    if (!state.mcpConfigText) return;
+    try {
+      await navigator.clipboard.writeText(state.mcpConfigText);
+      els.copyMcpBtn.textContent = "已复制 ✓";
+      setTimeout(() => {
+        els.copyMcpBtn.textContent = "复制 JSON";
+      }, 1500);
+    } catch {
+      els.copyMcpBtn.textContent = "复制失败";
+    }
+  });
+
+  // 初始化装载
+  refreshHealth();
+  refreshRunHistory();
+  refreshSkills();
+  refreshWiki();
+  refreshAudit();
+  refreshMcpConfig();
+})();
