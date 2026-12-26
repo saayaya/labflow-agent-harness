@@ -21,6 +21,9 @@
         <span id="pill-llm" class="pill pill-neutral">LLM: 加载中…</span>
         <span id="pill-labflow" class="pill pill-neutral">LabFlow: 加载中…</span>
         <span id="pill-tokens" class="pill pill-indigo">Skills 节省: --</span>
+        <button id="open-api-settings-btn" type="button" class="pill pill-btn" aria-haspopup="dialog" aria-controls="llm-settings-dialog">
+          <span aria-hidden="true">⚙</span> 配置 API
+        </button>
         <a class="pill pill-link" href="/docs" target="_blank" rel="noopener noreferrer">OpenAPI /docs <span aria-hidden="true">↗</span></a>
       </div>
     </header>
@@ -193,6 +196,73 @@
       </aside>
     </div>
   </div>
+
+  <!-- 网页内便捷 API 配置弹窗（原生 <dialog>，零 innerHTML，支持 DeepSeek / Qwen / Kimi / Ollama / Demo 一键切换） -->
+  <dialog id="llm-settings-dialog" class="settings-dialog" aria-labelledby="settings-dialog-title">
+    <form id="llm-settings-form" class="dialog-body" novalidate>
+      <div class="dialog-header">
+        <div>
+          <h2 id="settings-dialog-title" class="dialog-title">模型与 API 快捷配置</h2>
+          <p class="pane-hint">一键切换离线 Demo 或真实 OpenAI 兼容模型，密钥仅内存热生效（可选写入本地 .env，绝不回显明文）</p>
+        </div>
+        <button id="cfg-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="关闭配置弹窗">关闭</button>
+      </div>
+
+      <div class="preset-section">
+        <span class="field-label">快捷服务商模板</span>
+        <div id="cfg-preset-bar" class="btn-row" role="group" aria-label="大模型服务商快捷预设"></div>
+      </div>
+
+      <div class="form-grid">
+        <div class="form-field">
+          <label for="cfg-llm-mode" class="field-label">推理模式</label>
+          <select id="cfg-llm-mode" class="text-input">
+            <option value="demo">demo（离线零 Key 演示）</option>
+            <option value="openai">openai（真实兼容 API）</option>
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label for="cfg-llm-model" class="field-label">模型名称（LLM_MODEL）</label>
+          <input id="cfg-llm-model" type="text" class="text-input" maxlength="120" placeholder="例如：deepseek-chat / qwen-plus / qwen2.5:7b">
+        </div>
+
+        <div class="form-field form-field-full">
+          <label for="cfg-llm-base-url" class="field-label">API Base URL（LLM_BASE_URL，不含末尾 /chat/completions）</label>
+          <input id="cfg-llm-base-url" type="url" class="text-input" maxlength="256" placeholder="https://api.deepseek.com/v1">
+        </div>
+
+        <div class="form-field form-field-full">
+          <label for="cfg-llm-api-key" class="field-label">API Key（LLM_API_KEY）</label>
+          <div class="key-input-row">
+            <input id="cfg-llm-api-key" type="password" class="text-input" maxlength="256" autocomplete="off" placeholder="sk-...（本机 Ollama 可留空）">
+            <button id="cfg-toggle-key-btn" type="button" class="btn btn-ghost btn-sm">显示</button>
+          </div>
+          <span id="cfg-key-status" class="field-hint">当前未配置外部 API Key</span>
+        </div>
+
+        <div id="cfg-clear-key-row" class="form-field form-field-full checkbox-row is-hidden">
+          <input id="cfg-clear-key" type="checkbox">
+          <label for="cfg-clear-key">清除当前已保存的 API Key</label>
+        </div>
+
+        <div class="form-field form-field-full checkbox-row">
+          <input id="cfg-persist-env" type="checkbox">
+          <label for="cfg-persist-env">同步保存到本地 <code>.env</code> 文件（已加入 <code>.gitignore</code>，重启服务后仍生效）</label>
+        </div>
+      </div>
+
+      <p id="cfg-feedback" class="cfg-feedback is-hidden" role="status" aria-live="polite"></p>
+
+      <div class="dialog-footer">
+        <button id="cfg-test-btn" type="button" class="btn btn-secondary">测试连通性</button>
+        <div class="btn-row">
+          <button id="cfg-cancel-btn" type="button" class="btn btn-ghost">取消</button>
+          <button id="cfg-save-btn" type="submit" class="btn btn-primary">保存并立即生效</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/static/app.js" defer></script>
 </body>

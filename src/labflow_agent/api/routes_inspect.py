@@ -3,20 +3,92 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
-from labflow_agent.harness.guardrails import GuardrailError
+from labflow_agent.config import validate_http_url
+from labflow_agent.harness.guardrails import GuardrailError, check_no_symlink_components
 from labflow_agent.harness.manager import RunManager
 
 router = APIRouter(prefix="/api/v1", tags=["Observability & Knowledge"])
+
+LLM_PRESETS: list[dict[str, str]] = [
+    {
+        "id": "demo",
+        "label": "离线 Demo（零 Key）",
+        "llm_mode": "demo",
+        "llm_base_url": "https://api.deepseek.com/v1",
+        "llm_model": "deepseek-chat",
+    },
+    {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "llm_mode": "openai",
+        "llm_base_url": "https://api.deepseek.com/v1",
+        "llm_model": "deepseek-chat",
+    },
+    {
+        "id": "qwen",
+        "label": "通义千问 (Qwen)",
+        "llm_mode": "openai",
+        "llm_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "llm_model": "qwen-plus",
+    },
+    {
+        "id": "kimi",
+        "label": "Kimi (Moonshot)",
+        "llm_mode": "openai",
+        "llm_base_url": "https://api.moonshot.cn/v1",
+        "llm_model": "moonshot-v1-8k",
+    },
+    {
+        "id": "ollama",
+        "label": "本机 Ollama（无需 Key）",
+        "llm_mode": "openai",
+        "llm_base_url": "http://127.0.0.1:11434/v1",
+        "llm_model": "qwen2.5:7b",
+    },
+]
 
 
 class WikiSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=120, description="中文或英文检索关键词")
     top_k: int = Field(default=6, ge=1, le=15, description="最大返回条数")
+
+
+class UpdateLlmConfigRequest(BaseModel):
+    llm_mode: Literal["demo", "openai"] = Field(description="推理模式：demo 或 openai")
+    llm_base_url: str = Field(
+        default="https://api.deepseek.com/v1",
+        min_length=8,
+        max_length=256,
+        description="OpenAI 兼容 API Base URL（不含末尾 /chat/completions）",
+    )
+    llm_model: str = Field(
+        default="deepseek-chat",
+        max_length=120,
+        description="模型名称（如 deepseek-chat / qwen-plus / qwen2.5:7b）",
+    )
+    llm_api_key: str | None = Field(
+        default=None,
+        max_length=256,
+        description="API Key（留空则保留当前已存密钥）",
+    )
+    clear_api_key: bool = Field(default=False, description="是否清除当前已存 API Key")
+    persist_to_env: bool = Field(
+        default=False,
+        description="是否同步写入本地 .env 文件（已加入 .gitignore，重启仍生效）",
+    )
+
+
+class TestLlmConfigRequest(BaseModel):
+    llm_mode: Literal["demo", "openai"] = "openai"
+    llm_base_url: str = Field(default="https://api.deepseek.com/v1", max_length=256)
+    llm_model: str = Field(default="deepseek-chat", max_length=120)
+    llm_api_key: str | None = Field(default=None, max_length=256)
 
 
 def _get_manager(request: Request) -> RunManager:
@@ -154,12 +226,119 @@ async def get_memory_snapshot(request: Request) -> dict[str, Any]:
     return {"ok": True, "data": mgr.context.load_memory_snapshot()}
 
 
+@router.get("/llm-config")
+async def get_llm_config(request: Request) -> dict[str, Any]:
+    """查看当前推理引擎配置（API Key 仅返回脱敏掩码，绝不回显明文）。"""
+    mgr = _get_manager(request)
+    return {
+        "ok": True,
+        "data": {
+            **mgr.get_llm_config_public(),
+            "presets": LLM_PRESETS,
+        },
+    }
+
+
+@router.post("/llm-config")
+async def update_llm_config(
+    body: UpdateLlmConfigRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """在 Web 控制台内快捷配置或切换 Demo / OpenAI 兼容大模型 API。"""
+    mgr = _get_manager(request)
+    updated = await mgr.update_llm_config(
+        llm_mode=body.llm_mode,
+        llm_base_url=body.llm_base_url,
+        llm_model=body.llm_model,
+        llm_api_key=body.llm_api_key,
+        clear_api_key=body.clear_api_key,
+        persist_to_env=body.persist_to_env,
+    )
+    return {"ok": True, "data": {**updated, "presets": LLM_PRESETS}}
+
+
+@router.post("/llm-config/test")
+async def test_llm_config(
+    body: TestLlmConfigRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """轻量探测 OpenAI 兼容接口连通性（GET /models，不消耗对话 Token）。"""
+    mgr = _get_manager(request)
+    if body.llm_mode == "demo":
+        return {
+            "ok": True,
+            "data": {"reachable": True, "message": "离线 Demo 引擎就绪，无需 API Key。"},
+        }
+
+    clean_url = validate_http_url(body.llm_base_url, "LLM_BASE_URL")
+    raw_key = (
+        body.llm_api_key.strip()
+        if body.llm_api_key is not None and body.llm_api_key.strip()
+        else mgr.settings.llm_api_key.get_secret_value().strip()
+    )
+    if any(ch in raw_key for ch in ("\r", "\n", "\x00")):
+        raise ValueError("LLM_API_KEY 不允许包含换行或控制字符")
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if raw_key:
+        headers["Authorization"] = f"Bearer {raw_key}"
+
+    try:
+        async with httpx.AsyncClient(
+            base_url=clean_url,
+            follow_redirects=False,
+            timeout=httpx.Timeout(8.0, connect=4.0),
+        ) as client:
+            res = await client.get("/models", headers=headers)
+    except httpx.HTTPError as exc:
+        return {
+            "ok": True,
+            "data": {"reachable": False, "message": f"无法连接到 {clean_url}：{exc}"},
+        }
+
+    if res.status_code == 200:
+        return {
+            "ok": True,
+            "data": {
+                "reachable": True,
+                "status_code": 200,
+                "message": f"连通成功（HTTP 200），可直接保存并切换到模型 `{body.llm_model}`。",
+            },
+        }
+    if res.status_code in (401, 403):
+        return {
+            "ok": True,
+            "data": {
+                "reachable": False,
+                "status_code": res.status_code,
+                "message": f"鉴权未通过（HTTP {res.status_code}），请核对 API Key 是否有效。",
+            },
+        }
+    return {
+        "ok": True,
+        "data": {
+            "reachable": False,
+            "status_code": res.status_code,
+            "message": (
+                f"接口返回 HTTP {res.status_code}，"
+                "请确认 Base URL（需以 /v1 结尾）是否正确。"
+            ),
+        },
+    }
+
+
 @router.get("/mcp-config")
 async def get_mcp_config(request: Request) -> dict[str, Any]:
     mgr = _get_manager(request)
-    ws_posix = str(mgr.settings.workspace_dir).replace("\\", "/")
-    cfg_path = mgr.settings.workspace_dir / "configs" / "mcp.example.json"
-    if cfg_path.is_file():
+    ws_resolved = mgr.settings.workspace_dir.resolve()
+    ws_posix = str(ws_resolved).replace("\\", "/")
+    cfg_path = ws_resolved / "configs" / "mcp.example.json"
+    safe_cfg_file = False
+    try:
+        check_no_symlink_components(cfg_path, ws_resolved)
+        safe_cfg_file = cfg_path.resolve().is_relative_to(ws_resolved) and cfg_path.is_file()
+    except ValueError:
+        safe_cfg_file = False
+    if safe_cfg_file:
         config_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
         # 动态替换为当前运行工作区绝对路径，避免返回写死的开发者本机路径
         server_cfg = config_obj.get("mcpServers", {}).get("labflow-agent-mcp")

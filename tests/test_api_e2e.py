@@ -208,6 +208,91 @@ async def test_skills_wiki_audit_and_static_security_invariants(test_settings: S
             assert len(mcp_cfg["resources"]) == 3
             assert len(mcp_cfg["prompts"]) == 2
 
+            # 网页内便捷 API 配置：热切换 + 绝不回显明文密钥 + SSRF 拦截 + 安全持久化至 .env
+            llm_init = (await c.get("/api/v1/llm-config")).json()["data"]
+            assert llm_init["llm_mode"] == "demo"
+            assert llm_init["has_api_key"] is False
+            assert len(llm_init["presets"]) >= 4
+
+            # SSRF 云元数据地址拦截
+            ssrf = await c.post(
+                "/api/v1/llm-config",
+                json={
+                    "llm_mode": "openai",
+                    "llm_base_url": "http://169.254.169.254/latest",
+                    "llm_model": "evil",
+                },
+            )
+            assert ssrf.status_code == 400
+
+            # CRLF 换行注入拦截
+            crlf = await c.post(
+                "/api/v1/llm-config",
+                json={
+                    "llm_mode": "openai",
+                    "llm_base_url": "https://api.deepseek.com/v1",
+                    "llm_model": "deepseek-chat",
+                    "llm_api_key": "sk-abc\nHARNESS_API_KEY=hacked",
+                    "persist_to_env": True,
+                },
+            )
+            assert crlf.status_code == 400
+
+            # 正常切换为 openai 并保存到临时工作区 .env，校验脱敏掩码与审计日志不泄密
+            sw = await c.post(
+                "/api/v1/llm-config",
+                json={
+                    "llm_mode": "openai",
+                    "llm_base_url": "https://api.deepseek.com/v1",
+                    "llm_model": "deepseek-chat",
+                    "llm_api_key": "sk-secret-key-9876",
+                    "persist_to_env": True,
+                },
+            )
+            assert sw.status_code == 200
+            sw_data = sw.json()["data"]
+            assert sw_data["llm_mode"] == "openai"
+            assert sw_data["has_api_key"] is True
+            assert sw_data["api_key_masked"] == "sk-***9876"
+            assert "sk-secret-key-9876" not in sw.text
+
+            # 留空 api_key 修改模型名时自动保留已存密钥
+            sw2 = await c.post(
+                "/api/v1/llm-config",
+                json={
+                    "llm_mode": "openai",
+                    "llm_base_url": "https://api.deepseek.com/v1",
+                    "llm_model": "deepseek-reasoner",
+                },
+            )
+            assert sw2.status_code == 200
+            assert sw2.json()["data"]["api_key_masked"] == "sk-***9876"
+
+            # 审计日志含 LLM_CONFIG_UPDATED 但绝不含明文密钥
+            audits = (await c.get("/api/v1/audit?limit=10")).json()["data"]["logs"]
+            assert any(a["action"] == "LLM_CONFIG_UPDATED" for a in audits)
+            assert "sk-secret-key-9876" not in json.dumps(audits, ensure_ascii=False)
+
+            # 校验隔离工作区 .env 已正确写入且不包含非预期键
+            env_text = (test_settings.workspace_dir / ".env").read_text(encoding="utf-8")
+            assert "LLM_MODE=openai" in env_text
+            assert "LLM_MODEL=deepseek-chat" in env_text
+
+            # 切回 demo 并测试连通性探针
+            back = await c.post(
+                "/api/v1/llm-config",
+                json={
+                    "llm_mode": "demo",
+                    "llm_base_url": "https://api.deepseek.com/v1",
+                    "llm_model": "deepseek-chat",
+                    "clear_api_key": True,
+                },
+            )
+            assert back.status_code == 200
+            assert back.json()["data"]["has_api_key"] is False
+            probe = await c.post("/api/v1/llm-config/test", json={"llm_mode": "demo"})
+            assert probe.status_code == 200 and probe.json()["data"]["reachable"] is True
+
     # 静态安全防回归：确认前端脚本绝不包含 innerHTML / outerHTML / eval
     app_js = Path(__file__).resolve().parents[1] / "src" / "labflow_agent" / "static" / "app.js"
     js_src = app_js.read_text(encoding="utf-8")

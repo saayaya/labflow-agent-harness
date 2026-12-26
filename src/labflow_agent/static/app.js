@@ -57,6 +57,24 @@
     refreshAuditBtn: document.getElementById("refresh-audit-btn"),
     mcpConfigPre: document.getElementById("mcp-config-pre"),
     copyMcpBtn: document.getElementById("copy-mcp-btn"),
+    openApiSettingsBtn: document.getElementById("open-api-settings-btn"),
+    settingsDialog: document.getElementById("llm-settings-dialog"),
+    settingsForm: document.getElementById("llm-settings-form"),
+    cfgPresetBar: document.getElementById("cfg-preset-bar"),
+    cfgMode: document.getElementById("cfg-llm-mode"),
+    cfgModel: document.getElementById("cfg-llm-model"),
+    cfgBaseUrl: document.getElementById("cfg-llm-base-url"),
+    cfgApiKey: document.getElementById("cfg-llm-api-key"),
+    cfgToggleKeyBtn: document.getElementById("cfg-toggle-key-btn"),
+    cfgKeyStatus: document.getElementById("cfg-key-status"),
+    cfgClearKeyRow: document.getElementById("cfg-clear-key-row"),
+    cfgClearKey: document.getElementById("cfg-clear-key"),
+    cfgPersistEnv: document.getElementById("cfg-persist-env"),
+    cfgFeedback: document.getElementById("cfg-feedback"),
+    cfgTestBtn: document.getElementById("cfg-test-btn"),
+    cfgSaveBtn: document.getElementById("cfg-save-btn"),
+    cfgCancelBtn: document.getElementById("cfg-cancel-btn"),
+    cfgCloseBtn: document.getElementById("cfg-close-btn"),
   };
 
   function el(tag, className, text) {
@@ -1103,6 +1121,154 @@
       setTimeout(() => {
         els.copyMcpBtn.textContent = "复制 JSON";
       }, 1500);
+    }
+  });
+
+  // ---- 网页内快捷 API 配置弹窗 ----
+  function showCfgFeedback(message, kind = "info") {
+    els.cfgFeedback.textContent = message;
+    els.cfgFeedback.className =
+      kind === "ok"
+        ? "cfg-feedback cfg-feedback-ok"
+        : kind === "err"
+          ? "cfg-feedback cfg-feedback-err"
+          : "cfg-feedback";
+  }
+
+  function syncCfgFieldStates() {
+    const isDemo = els.cfgMode.value === "demo";
+    els.cfgBaseUrl.disabled = isDemo;
+    els.cfgModel.disabled = isDemo;
+    els.cfgApiKey.disabled = isDemo;
+    els.cfgToggleKeyBtn.disabled = isDemo;
+  }
+
+  function populateSettingsDialog(cfg) {
+    els.cfgMode.value = cfg.llm_mode || "demo";
+    els.cfgBaseUrl.value = cfg.llm_base_url || "https://api.deepseek.com/v1";
+    els.cfgModel.value = cfg.llm_model || "deepseek-chat";
+    els.cfgApiKey.value = "";
+    els.cfgApiKey.type = "password";
+    els.cfgToggleKeyBtn.textContent = "显示";
+    els.cfgClearKey.checked = false;
+    els.cfgPersistEnv.checked = false;
+
+    if (cfg.has_api_key) {
+      els.cfgKeyStatus.textContent = `当前已保存密钥（${cfg.api_key_masked}）；输入框留空则保持不变`;
+      els.cfgApiKey.placeholder = `已配置 (${cfg.api_key_masked})，留空保持不变`;
+      els.cfgClearKeyRow.classList.remove("is-hidden");
+    } else {
+      els.cfgKeyStatus.textContent = "当前未配置外部 API Key（离线 Demo 或本机 Ollama 无需密钥）";
+      els.cfgApiKey.placeholder = "sk-...（本机 Ollama 可留空）";
+      els.cfgClearKeyRow.classList.add("is-hidden");
+    }
+
+    clearNode(els.cfgPresetBar);
+    for (const preset of cfg.presets || []) {
+      const btn = el("button", "btn btn-secondary btn-sm", preset.label);
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        els.cfgMode.value = preset.llm_mode;
+        els.cfgBaseUrl.value = preset.llm_base_url;
+        els.cfgModel.value = preset.llm_model;
+        syncCfgFieldStates();
+        showCfgFeedback(`已填入「${preset.label}」模板，请补充 API Key（若需要）后保存。`, "info");
+      });
+      els.cfgPresetBar.appendChild(btn);
+    }
+    syncCfgFieldStates();
+  }
+
+  async function openSettingsDialog() {
+    els.cfgFeedback.className = "cfg-feedback is-hidden";
+    try {
+      const cfg = await apiFetch("/api/v1/llm-config");
+      populateSettingsDialog(cfg);
+    } catch (err) {
+      showCfgFeedback(`加载当前配置失败：${err.message}`, "err");
+    }
+    if (typeof els.settingsDialog.showModal === "function") {
+      els.settingsDialog.showModal();
+    } else {
+      els.settingsDialog.setAttribute("open", "open");
+    }
+  }
+
+  function closeSettingsDialog() {
+    if (typeof els.settingsDialog.close === "function") {
+      els.settingsDialog.close();
+    } else {
+      els.settingsDialog.removeAttribute("open");
+    }
+  }
+
+  els.openApiSettingsBtn.addEventListener("click", () => openSettingsDialog());
+  els.cfgCancelBtn.addEventListener("click", () => closeSettingsDialog());
+  els.cfgCloseBtn.addEventListener("click", () => closeSettingsDialog());
+  els.cfgMode.addEventListener("change", () => syncCfgFieldStates());
+
+  els.settingsDialog.addEventListener("click", (ev) => {
+    if (ev.target === els.settingsDialog) {
+      closeSettingsDialog();
+    }
+  });
+
+  els.cfgToggleKeyBtn.addEventListener("click", () => {
+    const showing = els.cfgApiKey.type === "text";
+    els.cfgApiKey.type = showing ? "password" : "text";
+    els.cfgToggleKeyBtn.textContent = showing ? "显示" : "隐藏";
+  });
+
+  els.cfgTestBtn.addEventListener("click", async () => {
+    els.cfgTestBtn.disabled = true;
+    showCfgFeedback("正在探测目标 API 连通性（GET /models）…", "info");
+    try {
+      const res = await apiFetch("/api/v1/llm-config/test", {
+        method: "POST",
+        body: {
+          llm_mode: els.cfgMode.value,
+          llm_base_url: els.cfgBaseUrl.value.trim(),
+          llm_model: els.cfgModel.value.trim(),
+          llm_api_key: els.cfgApiKey.value.trim() || null,
+        },
+      });
+      showCfgFeedback(res.message || "检测完成", res.reachable ? "ok" : "err");
+    } catch (err) {
+      showCfgFeedback(`连通性检测失败：${err.message}`, "err");
+    } finally {
+      els.cfgTestBtn.disabled = false;
+    }
+  });
+
+  els.settingsForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const wasPersisted = els.cfgPersistEnv.checked;
+    els.cfgSaveBtn.disabled = true;
+    showCfgFeedback("正在校验并热切换推理引擎…", "info");
+    try {
+      const updated = await apiFetch("/api/v1/llm-config", {
+        method: "POST",
+        body: {
+          llm_mode: els.cfgMode.value,
+          llm_base_url: els.cfgBaseUrl.value.trim(),
+          llm_model: els.cfgModel.value.trim(),
+          llm_api_key: els.cfgApiKey.value.trim() || null,
+          clear_api_key: els.cfgClearKey.checked,
+          persist_to_env: wasPersisted,
+        },
+      });
+      populateSettingsDialog(updated);
+      await refreshHealth();
+      refreshAudit();
+      const persistNote = wasPersisted ? "（已写入本地 .env）" : "（当前进程热生效）";
+      showCfgFeedback(
+        `已切换为 ${updated.llm_mode} · ${updated.active_model_name}${persistNote}`,
+        "ok"
+      );
+    } catch (err) {
+      showCfgFeedback(`保存失败：${err.message}`, "err");
+    } finally {
+      els.cfgSaveBtn.disabled = false;
     }
   });
 

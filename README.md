@@ -141,9 +141,12 @@ uv run labflow-agent serve
 
 ## 五、进阶联调模式
 
-### 1. 接入真实大模型（DeepSeek / 通义千问 Qwen / 本地 Ollama）
+### 1. 接入真实大模型（DeepSeek / 通义千问 Qwen / Kimi / 本地 Ollama）
 
-复制 `.env.example` 为 `.env`，修改推理引擎配置即可零代码切换真实 OpenAI 兼容模型（`loop.py` 严格多态，零 `if demo` 分支）：
+支持 **两种方式** 零代码热切换真实 OpenAI 兼容模型（`loop.py` 严格多态，零 `if demo` 分支）：
+
+- **方式 A（推荐 · 网页内一键配置）**：打开控制台 `http://127.0.0.1:8000`，点击右上角 **「⚙ 配置 API」** 按钮，选择 DeepSeek / 通义千问 / Kimi / 本机 Ollama 快捷模板并填入 `API Key`，支持**一键测试连通性**、**内存热生效**或勾选**同步写入本地 `.env`**（密钥绝不在接口响应或审计日志中明文回显）；
+- **方式 B（手动编辑 `.env`）**：复制 `.env.example` 为 `.env`，修改推理引擎配置后重启服务：
 
 ```dotenv
 LLM_MODE=openai
