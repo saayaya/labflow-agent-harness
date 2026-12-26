@@ -5,10 +5,24 @@
 (() => {
   "use strict";
 
+  const TOOL_RISK_MAP = {
+    list_tasks: "READ",
+    search_knowledge: "READ",
+    load_skill: "READ",
+    create_task: "WRITE",
+    update_task_status: "WRITE",
+    compile_wiki_page: "WRITE",
+    delete_task: "DANGEROUS",
+  };
+
   const state = {
     activeRunId: null,
     lastSeq: 0,
     eventSource: null,
+    sseRetries: 0,
+    reconnectTimer: null,
+    isSubmitting: false,
+    requestEpoch: 0,
     mcpConfigText: "",
   };
 
@@ -76,7 +90,7 @@
     return data.data;
   }
 
-  // 安全行内 Markdown 渲染（仅支持 **加粗**、`代码`、[链接](https?://...)）
+  // 安全行内 Markdown 渲染（支持嵌套 `code` 于 **bold** 中、严格 https?:// 链接白名单）
   function appendInlineMarkdown(parent, line) {
     const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
     let lastIndex = 0;
@@ -87,7 +101,14 @@
       }
       const token = match[0];
       if (token.startsWith("**") && token.endsWith("**")) {
-        parent.appendChild(el("strong", "", token.slice(2, -2)));
+        const strong = el("strong");
+        const inner = token.slice(2, -2);
+        if (inner.includes("`")) {
+          appendInlineMarkdown(strong, inner);
+        } else {
+          strong.textContent = inner;
+        }
+        parent.appendChild(strong);
       } else if (token.startsWith("`") && token.endsWith("`")) {
         parent.appendChild(el("code", "md-inline-code", token.slice(1, -1)));
       } else if (token.startsWith("[")) {
@@ -95,10 +116,11 @@
         const label = token.slice(1, labelEnd);
         const href = match[2] || "";
         if (/^https?:\/\//i.test(href)) {
-          const link = el("a", "md-link", label);
+          const link = el("a", "md-link");
           link.href = href;
           link.target = "_blank";
           link.rel = "noopener noreferrer";
+          appendInlineMarkdown(link, label);
           parent.appendChild(link);
         } else {
           parent.appendChild(document.createTextNode(label));
@@ -111,49 +133,112 @@
     }
   }
 
-  // 安全块级 Markdown 渲染（零 innerHTML，支持标题/列表/引用/代码块/安全表格）
+  // 安全块级 Markdown 渲染（零 innerHTML，支持标题、无序/有序列表、合并引用/冲突警报块、代码块、语义表格）
   function renderSafeMarkdown(text) {
     const container = el("div", "md-body");
     const lines = String(text || "").split(/\r?\n/);
-    let ul = null;
+    let listEl = null;
+    let listType = null;
+    let quoteLines = [];
     let tableRows = [];
     let inCode = false;
     let codeBuf = [];
 
     function flushList() {
-      if (ul) {
-        container.appendChild(ul);
-        ul = null;
+      if (listEl) {
+        container.appendChild(listEl);
+        listEl = null;
+        listType = null;
       }
+    }
+
+    function flushQuote() {
+      if (quoteLines.length === 0) return;
+      const isWarn = quoteLines[0].startsWith("[!WARNING]");
+      const bq = el("blockquote", isWarn ? "md-callout-warn" : "");
+      let innerUl = null;
+      const flushInnerUl = () => {
+        if (innerUl) {
+          bq.appendChild(innerUl);
+          innerUl = null;
+        }
+      };
+      quoteLines.forEach((ql, idx) => {
+        if (idx === 0 && isWarn) {
+          const titleText = ql.replace(/^\[!WARNING\]\s*/, "").trim() || "警告";
+          bq.appendChild(el("p", "md-callout-title", `⚠️ ${titleText}`));
+          return;
+        }
+        if (!ql) {
+          flushInnerUl();
+          return;
+        }
+        if (ql.startsWith("- ") || ql.startsWith("* ")) {
+          if (!innerUl) innerUl = el("ul");
+          const li = el("li");
+          appendInlineMarkdown(li, ql.slice(2));
+          innerUl.appendChild(li);
+        } else {
+          flushInnerUl();
+          const p = el("p");
+          appendInlineMarkdown(p, ql);
+          bq.appendChild(p);
+        }
+      });
+      flushInnerUl();
+      container.appendChild(bq);
+      quoteLines = [];
     }
 
     function flushTable() {
       if (tableRows.length === 0) return;
+      const wrap = el("div", "md-table-wrap");
       const table = el("table", "md-table");
-      const filtered = tableRows.filter((row) => !/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(row));
-      filtered.forEach((rawRow, rowIdx) => {
-        const cells = rawRow
-          .replace(/^\|/, "")
-          .replace(/\|$/, "")
-          .split("|")
-          .map((c) => c.trim());
-        const tr = el("tr");
-        const cellTag = rowIdx === 0 ? "th" : "td";
-        for (const cellText of cells) {
-          const cell = el(cellTag);
-          appendInlineMarkdown(cell, cellText);
-          tr.appendChild(cell);
+      const filtered = tableRows.filter(
+        (row) => !/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(row)
+      );
+      if (filtered.length > 0) {
+        const thead = el("thead");
+        const tbody = el("tbody");
+        filtered.forEach((rawRow, rowIdx) => {
+          const cells = rawRow
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => c.trim());
+          const tr = el("tr");
+          const cellTag = rowIdx === 0 ? "th" : "td";
+          for (const cellText of cells) {
+            const cell = el(cellTag);
+            if (cellTag === "th") cell.scope = "col";
+            appendInlineMarkdown(cell, cellText);
+            tr.appendChild(cell);
+          }
+          if (rowIdx === 0) {
+            thead.appendChild(tr);
+          } else {
+            tbody.appendChild(tr);
+          }
+        });
+        table.appendChild(thead);
+        if (tbody.childNodes.length > 0) {
+          table.appendChild(tbody);
         }
-        table.appendChild(tr);
-      });
-      container.appendChild(table);
+      }
+      wrap.appendChild(table);
+      container.appendChild(wrap);
       tableRows = [];
+    }
+
+    function flushAll() {
+      flushList();
+      flushQuote();
+      flushTable();
     }
 
     for (const rawLine of lines) {
       if (rawLine.trim().startsWith("```")) {
-        flushList();
-        flushTable();
+        flushAll();
         if (!inCode) {
           inCode = true;
           codeBuf = [];
@@ -171,17 +256,30 @@
 
       const trimmed = rawLine.trim();
       if (!trimmed) {
-        flushList();
-        flushTable();
+        flushAll();
         continue;
       }
+      if (trimmed === ">" || trimmed.startsWith("> ")) {
+        flushList();
+        flushTable();
+        quoteLines.push(trimmed === ">" ? "" : trimmed.slice(2).trim());
+        continue;
+      }
+      flushQuote();
+
       if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.split("|").length >= 3) {
         flushList();
         tableRows.push(trimmed);
         continue;
       }
       flushTable();
-      if (trimmed.startsWith("### ")) {
+
+      if (trimmed.startsWith("#### ")) {
+        flushList();
+        const h4 = el("h4");
+        appendInlineMarkdown(h4, trimmed.slice(5));
+        container.appendChild(h4);
+      } else if (trimmed.startsWith("### ")) {
         flushList();
         const h3 = el("h3");
         appendInlineMarkdown(h3, trimmed.slice(4));
@@ -191,16 +289,24 @@
         const h2 = el("h2");
         appendInlineMarkdown(h2, trimmed.replace(/^#+\s+/, ""));
         container.appendChild(h2);
-      } else if (trimmed.startsWith("> ")) {
-        flushList();
-        const bq = el("blockquote");
-        appendInlineMarkdown(bq, trimmed.slice(2));
-        container.appendChild(bq);
       } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-        if (!ul) ul = el("ul");
+        if (listType !== "ul") {
+          flushList();
+          listEl = el("ul");
+          listType = "ul";
+        }
         const li = el("li");
         appendInlineMarkdown(li, trimmed.slice(2));
-        ul.appendChild(li);
+        listEl.appendChild(li);
+      } else if (/^\d+\.\s+/.test(trimmed)) {
+        if (listType !== "ol") {
+          flushList();
+          listEl = el("ol");
+          listType = "ol";
+        }
+        const li = el("li");
+        appendInlineMarkdown(li, trimmed.replace(/^\d+\.\s+/, ""));
+        listEl.appendChild(li);
       } else {
         flushList();
         const p = el("p");
@@ -208,8 +314,7 @@
         container.appendChild(p);
       }
     }
-    flushList();
-    flushTable();
+    flushAll();
     if (inCode && codeBuf.length > 0) {
       container.appendChild(el("pre", "code-block", codeBuf.join("\n")));
     }
@@ -233,6 +338,7 @@
       ? bar.loaded_skills.join(", ")
       : "未加载（仅 L1）";
     els.telemetrySkills.textContent = skills;
+    els.telemetrySkills.title = skills;
     els.telemetryTime.textContent = bar.now_beijing || "";
   }
 
@@ -256,7 +362,7 @@
     const card = el("div", "alert-card");
     card.setAttribute("role", "alert");
     card.appendChild(
-      el("h4", "alert-title", `🚨 安全护栏告警：${payload.alert || "PROMPT_INJECTION_SUSPECTED"}`)
+      el("h3", "alert-title", `安全护栏告警：${payload.alert || "PROMPT_INJECTION_SUSPECTED"}`)
     );
     const patterns = Array.isArray(payload.patterns) ? payload.patterns.join(", ") : "";
     card.appendChild(
@@ -270,16 +376,30 @@
     els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
   }
 
+  function markHitlCardDecided(approvalId, noteText) {
+    const card = document.getElementById(`hitl-${approvalId}`);
+    if (!card) return;
+    const actions = card.querySelector(".hitl-actions");
+    if (!actions) return;
+    clearNode(actions);
+    actions.appendChild(el("span", "hitl-decided-note", noteText));
+  }
+
   function appendHitlCard(runId, approval, alreadyDecidedStatus = null) {
     const existing = document.getElementById(`hitl-${approval.id}`);
     if (existing) return;
 
     const card = el("section", "hitl-card");
     card.id = `hitl-${approval.id}`;
-    card.setAttribute("role", "alert");
+    card.setAttribute("role", "region");
+    card.setAttribute("aria-label", "高危操作人工审批卡片");
+
+    const srAnnounce = el("span", "sr-only", `检测到高危操作 ${approval.tool_name}，等待人工审批`);
+    srAnnounce.setAttribute("role", "alert");
+    card.appendChild(srAnnounce);
 
     const header = el("div", "hitl-header");
-    header.appendChild(el("h4", "hitl-title", "🛡️ HITL 高危操作硬拦截 — 等待人工审批"));
+    header.appendChild(el("h3", "hitl-title", "HITL 高危操作硬拦截 — 等待人工审批"));
     header.appendChild(el("span", "badge badge-dangerous", `DANGEROUS · ${approval.tool_name}`));
     card.appendChild(header);
 
@@ -305,9 +425,9 @@
     if (statusFinal) {
       actions.appendChild(el("span", "hitl-decided-note", `审批状态：${statusFinal}`));
     } else {
-      const approveBtn = el("button", "btn btn-approve", "✓ 批准执行删除");
+      const approveBtn = el("button", "btn btn-approve", "批准执行删除");
       approveBtn.type = "button";
-      const rejectBtn = el("button", "btn btn-danger", "✕ 拒绝拦截");
+      const rejectBtn = el("button", "btn btn-danger", "拒绝拦截");
       rejectBtn.type = "button";
 
       async function submitDecision(approve) {
@@ -320,9 +440,9 @@
             method: "POST",
             body: { approval_id: approval.id },
           });
-          clearNode(actions);
-          actions.appendChild(
-            el("span", "hitl-decided-note", approve ? "✓ 人类已批准（执行续跑中）" : "✕ 人类已拒绝（目标已保护）")
+          markHitlCardDecided(
+            approval.id,
+            approve ? "人类已批准（执行续跑中）" : "人类已拒绝（目标已保护）"
           );
           refreshAudit();
         } catch (err) {
@@ -363,9 +483,46 @@
   }
 
   function closeStream() {
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
+    }
+  }
+
+  async function syncRunFallback(runId) {
+    if (state.activeRunId !== runId) return;
+    try {
+      const detail = await apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}`);
+      if (state.activeRunId !== runId) return;
+      if (detail.status === "COMPLETED") {
+        appendChatCard("assistant", `LabFlow Agent（共 ${detail.step_count} 步）`, detail.final_answer || "", true);
+        els.runStateIndicator.textContent = "已完成（断线同步恢复）";
+        els.sendBtn.disabled = false;
+        refreshAllPanels();
+      } else if (detail.status === "FAILED") {
+        appendSecurityAlert({
+          alert: "RUN_FAILED",
+          message: detail.error_msg || "运行已中止",
+          patterns: ["FAILED"],
+          tool_name: "harness_loop",
+        });
+        els.runStateIndicator.textContent = "已中止";
+        els.sendBtn.disabled = false;
+        refreshAllPanels();
+      } else if (detail.status === "WAITING_APPROVAL" && detail.pending_approval) {
+        appendHitlCard(runId, detail.pending_approval);
+        els.runStateIndicator.textContent = "已暂停：等待人工审批（HITL）";
+      } else {
+        els.runStateIndicator.textContent = `连接已断开（当前状态：${detail.status}）`;
+        els.sendBtn.disabled = false;
+      }
+    } catch {
+      els.runStateIndicator.textContent = "SSE 连接断开且状态恢复失败，请刷新重试";
+      els.sendBtn.disabled = false;
     }
   }
 
@@ -376,6 +533,8 @@
     state.eventSource = es;
 
     const handleEvent = (raw) => {
+      if (state.activeRunId !== runId) return;
+      state.sseRetries = 0;
       let envelope;
       try {
         envelope = JSON.parse(raw.data);
@@ -406,12 +565,20 @@
           p.message || "",
           { patterns: p.patterns, tool: p.tool_name }
         );
+      } else if (type === "step_error") {
+        appendTraceCard(
+          `Step ${p.step} · 步骤异常（连续错误 ${p.consecutive_errors || 1}）`,
+          "DANGEROUS",
+          p.error || "步骤执行出错",
+          null
+        );
+        els.runStateIndicator.textContent = `步骤异常，继续重试中（第 ${p.step} 步）`;
       } else if (type === "tool_result") {
         updateStatusBar(p.status_bar);
         appendTraceCard(
           `Step ${p.step} · 观测返回 ${p.tool_name}`,
           p.risk_level || "READ",
-          p.injection_detected ? "⚠️ 已触发提示注入隔离告警并封装进 Nonce 数据笼" : "已封装进不可信数据笼并压缩",
+          p.injection_detected ? "已触发提示注入隔离告警并封装进 Nonce 数据笼" : "已封装进不可信数据笼并压缩",
           p.result_preview
         );
       } else if (type === "hitl_required") {
@@ -420,9 +587,16 @@
         if (p.approval) {
           appendHitlCard(runId, p.approval);
         }
+        refreshRunHistory(runId);
         refreshAudit();
       } else if (type === "hitl_decided") {
         els.runStateIndicator.textContent = p.approved ? "人类已批准，继续执行中…" : "人类已拒绝，生成报告中…";
+        if (p.approval_id) {
+          markHitlCardDecided(
+            p.approval_id,
+            p.approved ? "人类已批准（执行续跑中）" : "人类已拒绝（目标已保护）"
+          );
+        }
       } else if (type === "completed") {
         updateStatusBar(p.status_bar);
         appendChatCard("assistant", `LabFlow Agent（共 ${p.step} 步）`, p.final_answer || "", true);
@@ -459,17 +633,31 @@
     }
 
     es.onerror = () => {
-      if (es.readyState === EventSource.CLOSED) {
-        els.sendBtn.disabled = false;
+      if (state.activeRunId !== runId || state.eventSource !== es) return;
+      closeStream();
+      if (state.sseRetries < 3) {
+        state.sseRetries += 1;
+        els.runStateIndicator.textContent = `SSE 连接中断，正在断线续传（${state.sseRetries}/3）…`;
+        state.reconnectTimer = setTimeout(() => {
+          if (state.activeRunId === runId) {
+            connectStream(runId);
+          }
+        }, 1200 * state.sseRetries);
+      } else {
+        els.runStateIndicator.textContent = "SSE 重连超限，正在拉取最新状态…";
+        syncRunFallback(runId);
       }
     };
   }
 
   async function startPromptRun(promptText) {
     const clean = promptText.trim();
-    if (!clean) return;
+    if (!clean || state.isSubmitting) return;
+    state.isSubmitting = true;
+    const epoch = ++state.requestEpoch;
     closeStream();
     state.lastSeq = 0;
+    state.sseRetries = 0;
     els.sendBtn.disabled = true;
     els.runStateIndicator.textContent = "正在创建运行…";
 
@@ -482,22 +670,30 @@
         method: "POST",
         body: { prompt: clean, session_id: "web-console" },
       });
+      if (state.requestEpoch !== epoch) return;
       state.activeRunId = summary.id;
       connectStream(summary.id);
       refreshRunHistory(summary.id);
     } catch (err) {
-      els.runStateIndicator.textContent = `启动失败：${err.message}`;
-      els.sendBtn.disabled = false;
+      if (state.requestEpoch === epoch) {
+        els.runStateIndicator.textContent = `启动失败：${err.message}`;
+        els.sendBtn.disabled = false;
+      }
+    } finally {
+      state.isSubmitting = false;
     }
   }
 
   async function loadHistoricalRun(runId) {
     if (!runId) return;
+    const epoch = ++state.requestEpoch;
     closeStream();
     try {
       const detail = await apiFetch(`/api/v1/runs/${encodeURIComponent(runId)}`);
+      if (state.requestEpoch !== epoch) return;
       state.activeRunId = detail.id;
-      state.lastSeq = 0;
+      state.lastSeq = Number(detail.last_seq || 0);
+      state.sseRetries = 0;
       clearNode(els.chatFeed);
       clearNode(els.traceList);
 
@@ -515,9 +711,10 @@
 
       for (const s of detail.steps || []) {
         if (s.tool_name) {
+          const risk = s.role === "hitl_pause" ? "DANGEROUS" : (TOOL_RISK_MAP[s.tool_name] || "READ");
           appendTraceCard(
             `Step ${s.step_index} · ${s.tool_name}`,
-            s.role === "hitl_pause" ? "DANGEROUS" : "READ",
+            risk,
             s.thought || "",
             s.tool_result_compressed || s.tool_args
           );
@@ -532,12 +729,17 @@
       } else if (detail.error_msg) {
         appendSecurityAlert({ alert: "RUN_FAILED", message: detail.error_msg, patterns: [detail.status] });
       }
+
+      const isActive = detail.status === "RUNNING" || detail.status === "WAITING_APPROVAL";
+      els.sendBtn.disabled = isActive;
       els.runStateIndicator.textContent = `状态：${detail.status}`;
-      if (detail.status === "RUNNING" || detail.status === "WAITING_APPROVAL") {
+      if (isActive) {
+        // 携带 detail.last_seq 增量订阅，彻底避免已渲染步骤重复回放
         connectStream(detail.id);
       }
     } catch (err) {
       els.runStateIndicator.textContent = `加载失败：${err.message}`;
+      els.sendBtn.disabled = false;
     }
   }
 
@@ -556,6 +758,14 @@
     }
   }
 
+  const STATUS_LABEL_MAP = {
+    PENDING: "排队中",
+    RUNNING: "运行中",
+    WAITING_APPROVAL: "待审批",
+    COMPLETED: "已完成",
+    FAILED: "已中止",
+  };
+
   async function refreshRunHistory(selectedId = null) {
     try {
       const runs = await apiFetch("/api/v1/runs?limit=20");
@@ -564,8 +774,9 @@
       placeholder.value = "";
       els.historySelect.appendChild(placeholder);
       for (const r of runs) {
-        const snippet = r.user_prompt.length > 14 ? `${r.user_prompt.slice(0, 14)}…` : r.user_prompt;
-        const opt = el("option", "", `[${r.status}] ${snippet}`);
+        const tag = STATUS_LABEL_MAP[r.status] || r.status;
+        const snippet = r.user_prompt.length > 9 ? `${r.user_prompt.slice(0, 9)}…` : r.user_prompt;
+        const opt = el("option", "", `[${tag}] ${snippet}`);
         opt.value = r.id;
         if (selectedId && r.id === selectedId) opt.selected = true;
         els.historySelect.appendChild(opt);
@@ -629,6 +840,7 @@
       header.appendChild(el("span", "badge badge-write", `${loaded.tokens} Tokens`));
       els.skillPreview.appendChild(header);
       els.skillPreview.appendChild(renderSafeMarkdown(loaded.content));
+      els.skillPreview.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (err) {
       clearNode(els.skillPreview);
       els.skillPreview.appendChild(el("p", "muted-note", `加载失败：${err.message}`));
@@ -648,7 +860,7 @@
       const badges = el("div", "btn-row");
       badges.appendChild(el("span", item.source_type === "wiki" ? "badge badge-write" : "badge badge-read", item.source_type));
       if (item.has_conflict) {
-        badges.appendChild(el("span", "badge badge-dangerous", "⚠️ 含事实冲突"));
+        badges.appendChild(el("span", "badge badge-dangerous", "含事实冲突"));
       }
       top.appendChild(badges);
       card.appendChild(top);
@@ -687,6 +899,7 @@
       }
       els.wikiDetail.appendChild(top);
       els.wikiDetail.appendChild(renderSafeMarkdown(doc.body));
+      els.wikiDetail.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (err) {
       clearNode(els.wikiDetail);
       els.wikiDetail.appendChild(el("p", "muted-note", `读取失败：${err.message}`));
@@ -702,22 +915,29 @@
       );
       for (const apr of mcpPending) {
         const card = el("div", "hitl-card");
-        card.appendChild(el("h4", "hitl-title", `外部 MCP 待审批单：${apr.id}`));
+        card.appendChild(el("h3", "hitl-title", `外部 MCP 待审批单：${apr.id}`));
         card.appendChild(el("p", "item-desc", `${apr.tool_name} · ${JSON.stringify(apr.args)}`));
         const issueBtn = el("button", "btn btn-approve btn-sm", "签发一次性 confirm_token");
         issueBtn.type = "button";
+        const errSlot = el("p", "alert-desc is-hidden");
+        errSlot.setAttribute("role", "alert");
+
         issueBtn.addEventListener("click", async () => {
           issueBtn.disabled = true;
+          errSlot.classList.add("is-hidden");
           try {
             const res = await apiFetch(`/api/v1/approvals/${encodeURIComponent(apr.id)}/issue-token`, {
               method: "POST",
             });
             card.appendChild(el("pre", "code-block", `confirm_token: ${res.confirm_token}`));
           } catch (err) {
-            card.appendChild(el("p", "alert-desc", `签发失败：${err.message}`));
+            issueBtn.disabled = false;
+            errSlot.textContent = `签发失败：${err.message}`;
+            errSlot.classList.remove("is-hidden");
           }
         });
         card.appendChild(issueBtn);
+        card.appendChild(errSlot);
         els.mcpPendingBox.appendChild(card);
       }
 
@@ -759,7 +979,7 @@
     refreshAudit();
   }
 
-  // Tab 切换与键盘左右键无障碍导航
+  // WAI-ARIA APG Tabs 键盘无障碍导航（ArrowLeft / ArrowRight / Home / End）
   const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
   const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
 
@@ -782,16 +1002,15 @@
   tabs.forEach((tab, idx) => {
     tab.addEventListener("click", () => activateTab(tab));
     tab.addEventListener("keydown", (ev) => {
-      if (ev.key === "ArrowRight") {
+      let targetIdx = null;
+      if (ev.key === "ArrowRight") targetIdx = (idx + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") targetIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (ev.key === "Home") targetIdx = 0;
+      else if (ev.key === "End") targetIdx = tabs.length - 1;
+      if (targetIdx !== null) {
         ev.preventDefault();
-        const next = tabs[(idx + 1) % tabs.length];
-        activateTab(next);
-        next.focus();
-      } else if (ev.key === "ArrowLeft") {
-        ev.preventDefault();
-        const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
-        activateTab(prev);
-        prev.focus();
+        activateTab(tabs[targetIdx]);
+        tabs[targetIdx].focus();
       }
     });
   });
@@ -799,6 +1018,7 @@
   // 快捷场景按钮
   document.querySelectorAll(".scenario-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.isSubmitting) return;
       const prompt = btn.getAttribute("data-prompt") || "";
       els.promptInput.value = prompt;
       startPromptRun(prompt);
@@ -855,14 +1075,19 @@
     if (!state.mcpConfigText) return;
     try {
       await navigator.clipboard.writeText(state.mcpConfigText);
-      els.copyMcpBtn.textContent = "已复制 ✓";
+      els.copyMcpBtn.textContent = "已复制";
+    } catch {
+      els.copyMcpBtn.textContent = "复制失败";
+    } finally {
       setTimeout(() => {
         els.copyMcpBtn.textContent = "复制 JSON";
       }, 1500);
-    } catch {
-      els.copyMcpBtn.textContent = "复制失败";
     }
   });
+
+  // 页面卸载时主动关闭 SSE 连接，防止服务端队列泄漏
+  window.addEventListener("pagehide", closeStream);
+  window.addEventListener("beforeunload", closeStream);
 
   // 初始化装载
   refreshHealth();

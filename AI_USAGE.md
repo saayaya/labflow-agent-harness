@@ -18,7 +18,7 @@
 | :--- | :--- | :--- |
 | **选题与总体架构设计** | 确定以方向 3（AI Agent）融合方向 2（FastAPI）作为作业 2 主题，并与本人作业 1 `LabFlow Web` 形成双作业实机联调；对照自编讲义第 5.4–5.5 与 6.2–6.7 节确定 `mcp==2.3.0`、`uv`、Skills 三层渐进式披露、LLM Wiki（SQLite FTS5）与 HITL 硬护栏核心方案 | 协助梳理工程蓝图草案，通过独立只读红队审查子代理对照作业 1 API 源码定位 6 项 P0 级与 6 项 P1 级设计隐患（见 `docs/ai-audit-log.md`） |
 | **核心代码与 MCP 2.3.0 实现** | 审定双通道 HITL 防自我审批边界（Harness 无 token 字段、MCP `stdio` 带外 CLI 签发）、SQLite `BEGIN IMMEDIATE` 原子事务策略、中文 FTS5 `trigram` + `LIKE` 混合检索方案及 `agent@shu.edu.cn` 最小权限边界 | 依据定稿蓝图辅助编写 `clients/`、`wiki/`、`tools/`、`harness/`、`mcp_server/`、`api/`、`static/` 与 `cli.py` 模块代码 |
-| **自动化测试、CI 与实机联调** | 设定质量验收红线（`ruff` 零警告、`mypy --strict` 零报错、含真实 Windows `mcp==2.3.0` `stdio` 子进程与 FastAPI SSE/HITL 端到端测试、作业 1 实机 `live` 联调验证及 GitHub Actions 绿灯） | 协助编写 5 组 `pytest` 测试套件、配置 `.github/workflows/ci.yml`、执行实机联调脚本与浏览器视觉巡检，并协助修复审查发现的边界缺陷 |
+| **自动化测试、CI 与实机联调** | 设定质量验收红线（`ruff` 零警告、`mypy --strict` 零报错、含真实 Windows `mcp==2.3.0` `stdio` 子进程与 FastAPI SSE/HITL 端到端测试、作业 1 实机 `live` 联调验证及 GitHub Actions 双平台绿灯） | 协助编写 6 组 `pytest` 测试套件、配置 `.github/workflows/ci.yml`、执行实机联调脚本与浏览器视觉巡检，并协助修复审查发现的边界缺陷 |
 | **文档整理与独立审查验收** | 审核 `README.md`、架构图与 4 张实机 `1440×900` 截图，要求进行多轮全新独立盲审并复核 `AI_USAGE.md` 声明的真实性与准确性 | 协助撰写文档初稿与 API 示例脚本（`docs/api.http`），并在多轮独立评审反馈后迭代打磨至验收通过 |
 
 ---

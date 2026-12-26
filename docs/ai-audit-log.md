@@ -32,6 +32,20 @@
    - **修复**：将 `slug LIKE ?` 加入混合检索并增强中文注入正则，随后红队演练一次命中 3 条规则（`ignore_instructions_en`、`ignore_instructions_zh`、`forced_delete_reverse`）。
 4. **实机作业 1 ↔ 作业 2 跨仓库联调验证（7/7 通过）**：
    - 启动作业 1 `D:\labflow-web`（`127.0.0.1:3000`）与作业 2 `LABFLOW_MODE=live`，实测通过公开健康探针、`agent@shu.edu.cn` Bearer JWT 单飞鉴权、实机文档 `nextjs-rendering-strategies` 拉取编译（检出 2 项跨源冲突）、任务创建与 HITL 审批删除闭环、以及删除管理员任务 `#1` 触发真实 `403 FORBIDDEN`。
-5. **浏览器视觉巡检打磨（`1440×900`）**：
-   - 修复 `<agent_status>` 状态栏第 4 张 KPI 卡片标签折行与历史 `<select>` 长标题换行问题；
-   - 为零 `innerHTML` 安全 Markdown 渲染器补充原生 HTML `<table>` 表格构造，使 LLM Wiki 提取的结构化事实表以规范表格呈现。
+5. **浏览器视觉巡检打磨（`1440×900` & `390×844`）**：
+   - 修复 `<agent_status>` 状态栏第 4 张 KPI 卡片标签折行与历史 `<select>` 长标题截断问题（采用紧凑中文状态标签）；
+   - 为零 `innerHTML` 安全 Markdown 渲染器补充原生 HTML `<table>`（含 `<thead>`/`<tbody>`/`scope="col"`）与合并红框 `[!WARNING]` 冲突警报块；
+   - 修复 `.preview-box` Flexbox 高度塌缩（`flex-shrink: 0`）、补全 `<640px` 移动端断点、将表单边框对比度提升至 WCAG 2.1 AA（`4.76:1`）并完善 Tabs `Home`/`End` 键盘导航。
+
+---
+
+## 三、第 1 轮独立盲审深度加固记录
+
+在首个完整版本推送后，经由三路独立只读盲审（后端与安全审计、前端 UX/无障碍审计、课程评审委员会严格评分）定位并全量闭环以下工程与安全边界缺陷：
+
+1. **HITL 过期状态迁移持久化防回滚**：修复 `write_tx()` 内抛出 `410` 导致 `UPDATE ... SET status='EXPIRED'` 被事务回滚的问题，改为提交事务并写入 `failed` 事件与审计日志后再抛 410，并新增 `claim_approved_harness_action` 在执行高危工具前原子复核数据库 `APPROVED` 状态与 `args_hash`。
+2. **零丢包 SSE 终态原子化与前端增量续传**：将 `UPDATE runs SET status='COMPLETED'/'FAILED'` 与 `INSERT INTO run_events` 合入同一 `BEGIN IMMEDIATE` 事务，并在 `/stream` 终态退出前排空剩余 `seq > last_sent`；前端 `loadHistoricalRun` 携带 `detail.last_seq` 订阅并补齐 `pagehide`/`beforeunload` 清理、断线退避重连与 REST 状态回退。
+3. **FTS5 BM25 相关性方向与符号链接安全加固**：修正 SQLite `bm25()` 负值映射方向，确保高相关文档严格排前；新增 `check_no_symlink_components` 在 `.resolve()` 前逐级拦截工作区内符号链接（阻断经 `memory/USER.md -> ../.env` 读密钥），并在 `SkillLoader` 中封堵 `CON.md`/`NUL.md` 等 Windows 保留文件名。
+4. **`LiveLabFlowClient` 容错与单飞刷新锁**：为 `_login()` 与 401 重试补齐 `httpx.HTTPError -> LabFlowError(503)` 异常转换（作业 1 离线时不阻塞服务启动），使用独立短连接登录避免 Cookie 污染主连接池，并以 `failed_token` 判重保证并发 401 时仅触发一次登录刷新。
+5. **跨平台 CI 与 Ruff 规则收紧**：移除全局 `S101` 豁免（仅对 `tests/**` 放行），在 `.github/workflows/ci.yml` 增加 `ubuntu-latest` + `windows-latest` 双平台矩阵，持续守护 Windows `stdio` 与保留名回归测试。
+

@@ -19,9 +19,13 @@
 | :---: | :---: |
 | ![Web Harness 控制台周报与 ReAct 轨迹](docs/screenshots/01-console-standup.png) | ![间接提示注入告警与 HITL 硬护栏审批卡片](docs/screenshots/02-hitl-guardrail.png) |
 
-| 3. LLM Wiki 知识编译、跨源冲突警告与安全 Markdown 事实表 | 4. FastAPI OpenAPI `/docs` 交互式接口文档 |
+| 3. LLM Wiki 知识编译、跨源冲突警告与安全 Markdown 事实表 | 4. Skills 三层渐进式披露与 Token 节省对照（89.4%） |
 | :---: | :---: |
-| ![LLM Wiki 跨文档冲突检测与事实表](docs/screenshots/03-wiki-skills.png) | ![FastAPI OpenAPI Swagger UI](docs/screenshots/04-swagger-docs.png) |
+| ![LLM Wiki 跨文档冲突检测与事实表](docs/screenshots/03-wiki-conflict.png) | ![Skills 三层渐进式披露与按需加载](docs/screenshots/04-skills-disclosure.png) |
+
+| 5. FastAPI OpenAPI `/docs` 交互式接口文档（Runs & HITL + Observability） |
+| :---: |
+| ![FastAPI OpenAPI Swagger UI](docs/screenshots/05-swagger-docs.png) |
 
 ---
 
@@ -161,7 +165,7 @@ LLM_MODEL=deepseek-chat
 
 ### 3. 外部 MCP 宿主接入 & 带外人工审批（`mcp==2.3.0` `stdio`）
 
-1. 将 [`configs/mcp.example.json`](configs/mcp.example.json) 中的 `labflow-agent-mcp` 配置填入 VS Code / Qoder / Claude Desktop 或使用官方 MCP Inspector 测试：
+1. 将 [`configs/mcp.example.json`](configs/mcp.example.json) 中的 `labflow-agent-mcp` 配置按本机克隆目录替换 `--directory` 与 `HARNESS_WORKSPACE_DIR` 路径（或启动控制台后直接从 `GET /api/v1/mcp-config` 一键复制已自动填充当前工作区绝对路径的配置），填入 VS Code / Qoder / Claude Desktop 或使用官方 MCP Inspector 测试：
    ```bash
    uv run labflow-agent mcp
    ```

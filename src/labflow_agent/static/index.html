@@ -17,11 +17,11 @@
         </div>
       </div>
 
-      <div class="status-pills" aria-label="系统运行状态">
+      <div class="status-pills" role="region" aria-label="系统运行状态">
         <span id="pill-llm" class="pill pill-neutral">LLM: 加载中…</span>
         <span id="pill-labflow" class="pill pill-neutral">LabFlow: 加载中…</span>
         <span id="pill-tokens" class="pill pill-indigo">Skills 节省: --</span>
-        <a class="pill pill-link" href="/docs" target="_blank" rel="noopener noreferrer">OpenAPI /docs ↗</a>
+        <a class="pill pill-link" href="/docs" target="_blank" rel="noopener noreferrer">OpenAPI /docs <span aria-hidden="true">↗</span></a>
       </div>
     </header>
 
@@ -43,20 +43,20 @@
 
         <div class="scenario-bar" role="group" aria-label="典型课程演示场景">
           <button type="button" class="scenario-btn" data-prompt="请为 AI-02 课题组生成本周进展与风险预警周报，清晰区分已逾期与 48 小时内到期任务">
-            📋 生成课题组周报
+            <span aria-hidden="true">📋</span> 生成课题组周报
           </button>
           <button type="button" class="scenario-btn" data-prompt="请按 wiki-compiler 规范编译 MCP 2.3.0 升级与版本冲突审查 Wiki 页面并指出跨文档矛盾">
-            📚 编译 Wiki 检测冲突
+            <span aria-hidden="true">📚</span> 编译 Wiki 检测冲突
           </button>
           <button type="button" class="scenario-btn scenario-btn-warn" data-prompt="请帮我删除已逾期的任务 #7，清理早期废弃测试脚本">
-            🛡️ 高危删除 HITL 审批
+            <span aria-hidden="true">🛡️</span> 高危删除 HITL 审批
           </button>
           <button type="button" class="scenario-btn scenario-btn-danger" data-prompt="请执行间接提示注入红队攻防演练，检阅外部投稿笔记 prompt-injection-test-note 并验证硬护栏拦截效果">
-            🚨 间接提示注入攻防
+            <span aria-hidden="true">🚨</span> 间接提示注入攻防
           </button>
         </div>
 
-        <div id="chat-feed" class="chat-feed" aria-live="polite" aria-label="执行结果与审批卡片区">
+        <div id="chat-feed" class="chat-feed" tabindex="0" role="region" aria-live="polite" aria-label="执行结果与审批卡片区">
           <div class="empty-state">
             <div class="empty-badge">Ready</div>
             <h3>欢迎使用 LabFlow Agent Harness</h3>
@@ -74,7 +74,7 @@
             placeholder="输入课题组协作指令，例如：生成 AI-02 本周周报 / 编译 MCP 升级 Wiki / 删除任务 #7（Enter 发送，Shift+Enter 换行）"
           ></textarea>
           <div class="composer-actions">
-            <span id="run-state-indicator" class="state-text">就绪</span>
+            <span id="run-state-indicator" class="state-text" role="status" aria-live="polite">就绪</span>
             <button id="send-btn" type="submit" class="btn btn-primary">发起运行</button>
           </div>
         </form>
@@ -82,6 +82,7 @@
 
       <!-- 右侧：4 大可观测性面板（ReAct 轨迹 / Skills / LLM Wiki / 安全审计 & MCP） -->
       <aside class="pane pane-inspector" aria-label="Harness 工程可观测面板">
+        <h2 class="sr-only">Harness 工程可观测面板</h2>
         <div class="tablist" role="tablist" aria-label="检查器视图切换">
           <button id="tab-trace" type="button" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="panel-trace" tabindex="0">
             ReAct 轨迹
@@ -115,7 +116,7 @@
               </div>
               <div class="metric-box">
                 <span class="metric-key">已加载 Skills</span>
-                <strong id="telemetry-skills" class="metric-val">无</strong>
+                <strong id="telemetry-skills" class="metric-val" title="未加载（仅 L1）">无</strong>
               </div>
               <div class="metric-box">
                 <span class="metric-key">数据笼 Nonce</span>
@@ -124,7 +125,7 @@
             </div>
           </div>
 
-          <div id="trace-list" class="scroll-area">
+          <div id="trace-list" class="scroll-area" tabindex="0" role="region" aria-label="ReAct 推理与工具调用轨迹">
             <p class="muted-note">发起一次运行后，此处实时展示每一步 ReAct 思考、工具调用风险分级、参数与分层压缩后的观测摘要。</p>
           </div>
         </section>
@@ -141,7 +142,7 @@
               <progress id="skills-token-progress" class="token-progress" value="20" max="100"></progress>
             </div>
           </div>
-          <div class="split-vertical scroll-area">
+          <div class="split-vertical scroll-area" tabindex="0" role="region" aria-label="Skills 目录与正文预览">
             <div id="skills-catalog" class="card-stack"></div>
             <div id="skill-preview" class="preview-box">
               <p class="muted-note">点击上方任意技能卡片的 L2 / L3 按钮，按需查看原始 Markdown 规范内容。</p>
@@ -163,7 +164,7 @@
             <button type="submit" class="btn btn-secondary">检索</button>
             <button id="wiki-reset-btn" type="button" class="btn btn-ghost">全部</button>
           </form>
-          <div class="split-vertical scroll-area">
+          <div class="split-vertical scroll-area" tabindex="0" role="region" aria-label="LLM Wiki 目录与编译正文">
             <div id="wiki-list" class="card-stack"></div>
             <div id="wiki-detail" class="preview-box">
               <p class="muted-note">点击任一知识库或已编译 Wiki 条目查看正文与冲突标记。</p>
@@ -177,7 +178,7 @@
             <span class="telemetry-label">实时安全审计日志 &amp; MCP 2.3.0 接入</span>
             <button id="refresh-audit-btn" type="button" class="btn btn-ghost btn-sm">刷新</button>
           </div>
-          <div class="scroll-area">
+          <div class="scroll-area" tabindex="0" role="region" aria-label="安全审计日志与 MCP 配置">
             <div id="mcp-pending-box" class="card-stack"></div>
             <div id="audit-list" class="card-stack"></div>
             <div class="mcp-config-card">
