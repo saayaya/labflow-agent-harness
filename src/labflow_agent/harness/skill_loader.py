@@ -1,0 +1,180 @@
+"""Skills 三层渐进式披露加载器（L1 元数据目录 -> L2 SKILL.md 正文 -> L3 references/*.md 细则）。"""
+
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field
+
+from labflow_agent.wiki.store import SAFE_SLUG_RE, WINDOWS_RESERVED_NAMES
+
+SAFE_REF_FILE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}\.md$")
+
+
+def estimate_tokens(text: str) -> int:
+    """估算中英混合文本 Token 消耗（用于直观展示 Skills 渐进式披露节省量）。"""
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text.encode("utf-8")) / 3))
+
+
+class SkillCatalogItem(BaseModel):
+    name: str
+    title: str
+    when_to_use: str
+    references: list[str] = Field(default_factory=list)
+    l1_tokens: int
+    l2_tokens: int
+    total_tokens: int
+
+
+class SkillLoadResult(BaseModel):
+    name: str
+    level: str
+    reference_file: str | None = None
+    content: str
+    tokens: int
+    available_references: list[str] = Field(default_factory=list)
+
+
+def _parse_frontmatter(raw_md: str) -> tuple[dict[str, object], str]:
+    if not raw_md.startswith("---"):
+        return {}, raw_md
+    parts = raw_md.split("---", 2)
+    if len(parts) < 3:
+        return {}, raw_md
+    loaded = yaml.safe_load(parts[1])
+    meta = loaded if isinstance(loaded, dict) else {}
+    return meta, parts[2].strip()
+
+
+class SkillLoader:
+    """严格防路径穿越与 Windows 保留名绕过的 Skills 加载器。"""
+
+    def __init__(self, skills_dir: Path) -> None:
+        self._skills_dir = skills_dir.resolve()
+
+    def _validate_skill_name(self, name: str) -> str:
+        cleaned = name.strip().lower()
+        if not SAFE_SLUG_RE.match(cleaned) or cleaned in WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"非法技能名: {name}")
+        return cleaned
+
+    def _safe_resolve_file(self, base: Path, relative: Path) -> Path:
+        base_resolved = base.resolve()
+        target = (base_resolved / relative).resolve()
+        if not target.is_relative_to(base_resolved):
+            raise ValueError("检测到非法技能路径穿越")
+        if target.is_symlink() or not target.is_file():
+            raise FileNotFoundError(f"目标技能文件不存在或不允许访问: {relative}")
+        return target
+
+    def list_l1_catalog(self) -> list[SkillCatalogItem]:
+        """L1 层：仅读取每个技能的 YAML frontmatter，实现最低 Token 常驻目录。"""
+        if not self._skills_dir.is_dir():
+            return []
+        items: list[SkillCatalogItem] = []
+        for entry in sorted(self._skills_dir.iterdir()):
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            skill_name = entry.name.lower()
+            if not SAFE_SLUG_RE.match(skill_name) or skill_name in WINDOWS_RESERVED_NAMES:
+                continue
+            skill_md = entry / "SKILL.md"
+            if not skill_md.is_file() or skill_md.is_symlink():
+                continue
+
+            raw_text = skill_md.read_text(encoding="utf-8")
+            meta, _body = _parse_frontmatter(raw_text)
+            title = str(meta.get("title") or skill_name)
+            when_to_use = str(meta.get("when_to_use") or "")
+            raw_refs = meta.get("references")
+            refs: list[str] = []
+            ref_tokens = 0
+            if isinstance(raw_refs, list):
+                for r in raw_refs:
+                    r_name = str(r).strip()
+                    if SAFE_REF_FILE_RE.match(r_name):
+                        ref_path = entry / "references" / r_name
+                        if ref_path.is_file() and not ref_path.is_symlink():
+                            refs.append(r_name)
+                            ref_tokens += estimate_tokens(ref_path.read_text(encoding="utf-8"))
+
+            l1_line = f"- {skill_name} ({title}): {when_to_use}"
+            l1_tokens = estimate_tokens(l1_line)
+            l2_tokens = estimate_tokens(raw_text)
+            items.append(
+                SkillCatalogItem(
+                    name=skill_name,
+                    title=title,
+                    when_to_use=when_to_use,
+                    references=refs,
+                    l1_tokens=l1_tokens,
+                    l2_tokens=l2_tokens,
+                    total_tokens=l2_tokens + ref_tokens,
+                )
+            )
+        return items
+
+    def load_skill(
+        self,
+        skill_name: str,
+        reference_file: str | None = None,
+    ) -> SkillLoadResult:
+        """按需加载 L2（SKILL.md）或 L3（references/<file>.md）。"""
+        safe_name = self._validate_skill_name(skill_name)
+        skill_dir = (self._skills_dir / safe_name).resolve()
+        if not skill_dir.is_relative_to(self._skills_dir) or not skill_dir.is_dir():
+            raise FileNotFoundError(f"技能不存在: {safe_name}")
+
+        skill_md_path = self._safe_resolve_file(skill_dir, Path("SKILL.md"))
+        raw_md = skill_md_path.read_text(encoding="utf-8")
+        meta, _ = _parse_frontmatter(raw_md)
+        raw_refs = meta.get("references")
+        available_refs = (
+            [str(r).strip() for r in raw_refs if SAFE_REF_FILE_RE.match(str(r).strip())]
+            if isinstance(raw_refs, list)
+            else []
+        )
+
+        if reference_file is None or not reference_file.strip():
+            return SkillLoadResult(
+                name=safe_name,
+                level="L2",
+                content=raw_md,
+                tokens=estimate_tokens(raw_md),
+                available_references=available_refs,
+            )
+
+        clean_ref = reference_file.strip()
+        if not SAFE_REF_FILE_RE.match(clean_ref):
+            raise ValueError("reference_file 仅允许纯文件名（如 template.md），严禁路径分隔符")
+        ref_path = self._safe_resolve_file(skill_dir / "references", Path(clean_ref))
+        ref_text = ref_path.read_text(encoding="utf-8")
+        return SkillLoadResult(
+            name=safe_name,
+            level="L3",
+            reference_file=clean_ref,
+            content=ref_text,
+            tokens=estimate_tokens(ref_text),
+            available_references=available_refs,
+        )
+
+    def format_l1_prompt_block(self) -> tuple[str, int, int]:
+        """返回 (<available_skills> 文本, L1 总 token, 若全量注入所需 token)。"""
+        catalog = self.list_l1_catalog()
+        if not catalog:
+            return "<available_skills>\n（无可用技能）\n</available_skills>", 0, 0
+        lines = ["<available_skills>"]
+        l1_sum = 0
+        full_sum = 0
+        for item in catalog:
+            refs_hint = f" [L3 细则: {', '.join(item.references)}]" if item.references else ""
+            lines.append(f"- {item.name}（{item.title}）：{item.when_to_use}{refs_hint}")
+            l1_sum += item.l1_tokens
+            full_sum += item.total_tokens
+        lines.append("</available_skills>")
+        return "\n".join(lines), l1_sum, full_sum
