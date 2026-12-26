@@ -1,0 +1,184 @@
+"""FastAPI 应用工厂：lifespan 资源托管、严格本机 CORS、CSP 安全响应头与写请求守卫。"""
+
+from __future__ import annotations
+
+import hmac
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+
+from labflow_agent.api.routes_inspect import router as inspect_router
+from labflow_agent.api.routes_runs import router as runs_router
+from labflow_agent.clients.base import LabFlowClient, LabFlowError
+from labflow_agent.config import Settings, get_settings
+from labflow_agent.harness.guardrails import GuardrailError
+from labflow_agent.harness.llm_client import LLMClient
+from labflow_agent.harness.manager import RunManager
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+STRICT_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "font-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+
+DOCS_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "img-src 'self' data: https://fastapi.tiangolo.com; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+
+MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"ok": False, "error": {"code": code, "message": message}},
+    )
+
+
+class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
+    """为所有响应注入安全头与严格 CSP，并对写请求执行 Origin/API Key/JSON 守卫。"""
+
+    def __init__(self, app: Any, settings: Settings) -> None:
+        super().__init__(app)
+        self._allowed_origins = set(settings.cors_origin_list)
+        self._api_key = settings.harness_api_key.get_secret_value().strip()
+
+    async def dispatch(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        path = request.url.path
+
+        if path.startswith("/api/v1/") and request.method in MUTATING_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None:
+                cleaned_origin = origin.strip().rstrip("/")
+                if cleaned_origin not in self._allowed_origins:
+                    return _error_response(
+                        403,
+                        "ORIGIN_FORBIDDEN",
+                        f"拒绝跨站写请求：来源 {cleaned_origin} 不在允许白名单内",
+                    )
+
+            if self._api_key:
+                provided = request.headers.get("x-api-key", "").strip()
+                if not provided or not hmac.compare_digest(provided, self._api_key):
+                    return _error_response(401, "UNAUTHORIZED", "缺少或无效的 X-API-Key")
+
+            content_len = request.headers.get("content-length", "0").strip()
+            if content_len.isdigit() and int(content_len) > 0:
+                ctype = request.headers.get("content-type", "").lower()
+                if "application/json" not in ctype:
+                    return _error_response(
+                        415,
+                        "UNSUPPORTED_MEDIA_TYPE",
+                        "API 写接口仅接受 application/json 请求体",
+                    )
+
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            DOCS_CSP if path in ("/docs", "/redoc") else STRICT_CSP
+        )
+        return response
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    labflow_override: LabFlowClient | None = None,
+    llm_override: LLMClient | None = None,
+) -> FastAPI:
+    cfg = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        mgr = RunManager(
+            cfg,
+            labflow_override=labflow_override,
+            llm_override=llm_override,
+        )
+        application.state.manager = mgr
+        await mgr.startup()
+        try:
+            yield
+        finally:
+            await mgr.shutdown()
+
+    app = FastAPI(
+        title="LabFlow Agent Harness",
+        description=(
+            "《Internet应用开发》(23306046) 作业 2：基于 mcp==2.3.0 MCPServer、"
+            "Skills 三层渐进式披露、LLM Wiki（SQLite FTS5）与 HITL 硬护栏的 AI Agent 工程平台。"
+        ),
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origin_list,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-API-Key", "Last-Event-ID"],
+    )
+    app.add_middleware(SecurityAndWriteGuardMiddleware, settings=cfg)
+
+    @app.exception_handler(GuardrailError)
+    async def _guardrail_handler(_req: Request, exc: GuardrailError) -> JSONResponse:
+        return _error_response(exc.status_code, exc.code, exc.message)
+
+    @app.exception_handler(LabFlowError)
+    async def _labflow_handler(_req: Request, exc: LabFlowError) -> JSONResponse:
+        return _error_response(exc.status_code, exc.code, exc.message)
+
+    @app.exception_handler(ValueError)
+    async def _value_handler(_req: Request, exc: ValueError) -> JSONResponse:
+        return _error_response(400, "VALIDATION_ERROR", str(exc))
+
+    app.include_router(runs_router)
+    app.include_router(inspect_router)
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index_page() -> Response:
+        index_file = STATIC_DIR / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file, media_type="text/html; charset=utf-8")
+        return JSONResponse(
+            {
+                "ok": True,
+                "message": "LabFlow Agent Harness API 正在运行，请访问 /docs 查看 OpenAPI 文档。",
+            }
+        )
+
+    return app
+
+
+app = create_app()
