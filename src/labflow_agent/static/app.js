@@ -756,8 +756,10 @@
         connectStream(detail.id);
       }
     } catch (err) {
-      els.runStateIndicator.textContent = `加载失败：${err.message}`;
-      els.sendBtn.disabled = false;
+      if (state.requestEpoch === epoch) {
+        els.runStateIndicator.textContent = `加载失败：${err.message}`;
+        els.sendBtn.disabled = false;
+      }
     }
   }
 
@@ -800,7 +802,7 @@
         els.historySelect.appendChild(opt);
       }
     } catch {
-      // ignore transient errors
+      // ignore transient history poll errors
     }
   }
 
@@ -975,8 +977,9 @@
         );
         els.auditList.appendChild(card);
       }
-    } catch {
-      // ignore transient errors
+    } catch (err) {
+      clearNode(els.auditList);
+      els.auditList.appendChild(el("p", "muted-note", `刷新审计日志失败：${err.message}`));
     }
   }
 
@@ -1050,7 +1053,7 @@
   });
 
   els.promptInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey) {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
       ev.preventDefault();
       startPromptRun(els.promptInput.value);
     }

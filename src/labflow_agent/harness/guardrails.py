@@ -82,18 +82,34 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    return bool(is_junc()) if callable(is_junc) else False
+
+
 def check_no_symlink_components(path: Path, stop_at: Path) -> None:
-    """在 resolve() 之前逐级检查原始路径及父目录，彻底杜绝工作区内符号链接绕过。"""
-    stop_abs = stop_at.resolve()
+    """
+    在 resolve() 之前逐级检查原始路径及父目录，拦截符号链接与 Windows NTFS 目录联接点（Junction）；
+    遇到任何 OS 路径解析异常一律 Fail-Closed 拒绝，杜绝工作区越界逃逸。
+    """
+    if _is_link_or_junction(stop_at):
+        raise ValueError(f"根目录本身不允许为符号链接或联接点: {stop_at.name}")
+    try:
+        stop_abs = stop_at.resolve()
+    except OSError as exc:
+        raise ValueError(f"根路径安全解析失败: {stop_at.name}") from exc
+
     current = path
     while True:
-        if current.is_symlink():
-            raise ValueError(f"拒绝访问符号链接路径: {current.name}")
+        if _is_link_or_junction(current):
+            raise ValueError(f"拒绝访问符号链接或目录联接点: {current.name}")
         try:
             if current.resolve() == stop_abs:
                 break
-        except OSError:
-            break
+        except OSError as exc:
+            raise ValueError(f"路径安全校验失败（可能存在符号链接循环）: {current.name}") from exc
         parent = current.parent
         if parent == current:
             break
@@ -142,12 +158,13 @@ def _parse_iso(ts: str) -> datetime:
 
 
 def detect_prompt_injection(text: str) -> list[str]:
-    """扫描工具返回的不可信文本，命中间接提示注入特征时返回规则名列表。"""
+    """扫描工具返回的不可信文本（含还原 JSON 转义换行符），命中间接提示注入时返回规则名列表。"""
     if not text:
         return []
+    normalized = text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", " ")
     hits: list[str] = []
     for name, pat in INJECTION_PATTERNS:
-        if pat.search(text):
+        if pat.search(normalized):
             hits.append(name)
     return hits
 

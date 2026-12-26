@@ -113,6 +113,19 @@ class SecurityAndWriteGuardMiddleware(BaseHTTPMiddleware):
                         path,
                     )
 
+            # 先检查 Content-Length 头短路拦截超大请求体，再读取真实请求体覆盖 chunked 编码
+            cl_header = request.headers.get("content-length", "").strip()
+            if (
+                cl_header.isascii()
+                and cl_header.isdigit()
+                and int(cl_header) > MAX_REQUEST_BODY_BYTES
+            ):
+                return _error_response(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    "请求体超过 1 MiB 大小限制",
+                    path,
+                )
             raw_body = await request.body()
             if len(raw_body) > MAX_REQUEST_BODY_BYTES:
                 return _error_response(

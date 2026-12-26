@@ -122,18 +122,18 @@ class WikiStore:
     """管理 knowledge_base/{raw,wiki} 文件资产与 SQLite FTS5 trigram 混合检索索引。"""
 
     def __init__(self, knowledge_dir: Path, db: HarnessDatabase) -> None:
+        self._knowledge_dir_raw = knowledge_dir
         self._knowledge_dir = knowledge_dir.resolve()
-        self._raw_dir = self._knowledge_dir / "raw"
-        self._wiki_dir = self._knowledge_dir / "wiki"
+        self._raw_dir = self._knowledge_dir_raw / "raw"
+        self._wiki_dir = self._knowledge_dir_raw / "wiki"
         self._db = db
 
     def _safe_child_md(self, parent: Path, slug: str) -> Path:
         safe_slug = validate_safe_slug(slug)
-        parent_resolved = parent.resolve()
         raw_target = parent / f"{safe_slug}.md"
-        check_no_symlink_components(raw_target, parent_resolved)
+        check_no_symlink_components(raw_target, self._knowledge_dir_raw)
         target = raw_target.resolve()
-        if not target.is_relative_to(parent_resolved):
+        if not target.is_relative_to(self._knowledge_dir):
             raise ValueError("检测到非法路径穿越")
         return target
 
@@ -190,7 +190,7 @@ class WikiStore:
         count = 0
         for folder, src_type in ((self._raw_dir, "raw"), (self._wiki_dir, "wiki")):
             try:
-                check_no_symlink_components(folder, self._knowledge_dir)
+                check_no_symlink_components(folder, self._knowledge_dir_raw)
             except ValueError:
                 continue
             if not folder.is_dir():
@@ -199,7 +199,7 @@ class WikiStore:
                 if path.name.lower() == "index.md":
                     continue
                 try:
-                    check_no_symlink_components(path, self._knowledge_dir)
+                    check_no_symlink_components(path, self._knowledge_dir_raw)
                 except ValueError:
                     continue
                 if not path.resolve().is_relative_to(self._knowledge_dir):
@@ -315,9 +315,14 @@ class WikiStore:
                        OR title LIKE ? ESCAPE '\\'
                        OR tags_csv LIKE ? ESCAPE '\\'
                        OR body LIKE ? ESCAPE '\\'
+                    ORDER BY CASE
+                        WHEN title LIKE ? ESCAPE '\\' THEN 0
+                        WHEN tags_csv LIKE ? ESCAPE '\\' THEN 1
+                        ELSE 2
+                    END, updated_at DESC
                     LIMIT ?;
                     """,
-                    (escaped, escaped, escaped, escaped, k * 2),
+                    (escaped, escaped, escaped, escaped, escaped, escaped, k * 2),
                 ) as cur:
                     for row in await cur.fetchall():
                         slug = str(row["slug"])
@@ -423,11 +428,14 @@ class WikiStore:
     def read_index_markdown(self) -> str:
         idx = self._wiki_dir / "index.md"
         try:
-            check_no_symlink_components(idx, self._wiki_dir)
+            check_no_symlink_components(idx, self._knowledge_dir_raw)
+            resolved = idx.resolve()
+            if not resolved.is_relative_to(self._knowledge_dir):
+                raise ValueError("索引文件越界")
         except ValueError:
             return "# LabFlow LLM Wiki 索引目录\n\n（索引路径安全校验未通过）\n"
-        if idx.is_file():
-            return idx.read_text(encoding="utf-8")
+        if resolved.is_file():
+            return resolved.read_text(encoding="utf-8")
         return "# LabFlow LLM Wiki 索引目录\n\n（暂无已编译维基页）\n"
 
     async def compile_wiki_page(
@@ -580,5 +588,8 @@ class WikiStore:
             lines.append(f"- [[{d.slug}]] — {d.title}{badge}{refs}")
         lines.append("")
         idx_path = self._wiki_dir / "index.md"
-        check_no_symlink_components(idx_path, self._wiki_dir)
-        idx_path.write_text("\n".join(lines), encoding="utf-8")
+        check_no_symlink_components(idx_path, self._knowledge_dir_raw)
+        idx_resolved = idx_path.resolve()
+        if not idx_resolved.is_relative_to(self._knowledge_dir):
+            raise ValueError("拒绝写入越界索引路径")
+        idx_resolved.write_text("\n".join(lines), encoding="utf-8")

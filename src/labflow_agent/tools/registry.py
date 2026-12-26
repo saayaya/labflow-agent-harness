@@ -35,12 +35,25 @@ class ListTasksInput(BaseModel):
     q: str | None = Field(default=None, max_length=100, description="关键词搜索标题与描述")
     limit: int = Field(default=20, ge=1, le=100, description="返回数量上限（1-100）")
 
+    @field_validator("due_before")
+    @classmethod
+    def _check_due_before(cls, v: str | None) -> str | None:
+        return normalize_iso_datetime(v) if v else None
+
 
 class CreateTaskInput(BaseModel):
     title: str = Field(..., min_length=2, max_length=120, description="任务标题（2-120 字）")
     description: str = Field(default="", max_length=2000, description="任务详细说明")
     priority: TaskPriority = Field(default="MEDIUM", description="优先级：LOW / MEDIUM / HIGH")
     due_date: str | None = Field(default=None, description="截止时间（ISO-8601 或 YYYY-MM-DD）")
+
+    @field_validator("title")
+    @classmethod
+    def _check_title(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("任务标题去除空白后至少需要 2 个字符")
+        return cleaned
 
     @field_validator("due_date")
     @classmethod

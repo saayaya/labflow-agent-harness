@@ -509,6 +509,8 @@ def run_stdio_server(settings: Settings | None = None) -> None:
         sys.stdin.reconfigure(encoding="utf-8")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
     logging.basicConfig(
         level=logging.WARNING,
         stream=sys.stderr,

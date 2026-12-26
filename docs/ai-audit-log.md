@@ -49,3 +49,13 @@
 4. **`LiveLabFlowClient` 容错与单飞刷新锁**：为 `_login()` 与 401 重试补齐 `httpx.HTTPError -> LabFlowError(503)` 异常转换（作业 1 离线时不阻塞服务启动），使用独立短连接登录避免 Cookie 污染主连接池，并以 `failed_token` 判重保证并发 401 时仅触发一次登录刷新。
 5. **跨平台 CI 与 Ruff 规则收紧**：移除全局 `S101` 豁免（仅对 `tests/**` 放行），在 `.github/workflows/ci.yml` 增加 `ubuntu-latest` + `windows-latest` 双平台矩阵，持续守护 Windows `stdio` 与保留名回归测试。
 
+---
+
+## 四、第 2–3 轮独立盲审深度收口记录
+
+1. **CORS/API Key 守卫顺序与全端点覆盖**：调整 Starlette LIFO 中间件注册顺序将 `CORSMiddleware` 置于外层、放行 `OPTIONS` 预检并统一保护除 `/api/v1/health` 外的全部 `/api/v1/*` 路由；新增 `Content-Length` 1 MiB 前置短路拦截（413）与严格媒体类型匹配（415）。
+2. **Windows NTFS 联接点（Junction）与 Fail-Closed 路径沙箱**：在 `check_no_symlink_components` 中同时拦截 `Path.is_symlink()` 与 Python 3.12 Windows `Path.is_junction()`，遇 `OSError` 改为 Fail-Closed 拒绝；`WikiStore` 与 `SkillLoader` 保留未解析根目录，所有 `is_relative_to()` 严格锚定至根边界，消除子目录联接点越界风险。
+3. **平滑 Logistic BM25、JSON 换行注入扫描与端口同步**：将 BM25 映射改为全局单调平滑 Logistic 曲线；`detect_prompt_injection` 先还原 JSON 转义 `\n`/`\t` 再匹配多行规则；`Settings.cors_origin_list` 与 `HARNESS_PORT` 自动联动。
+4. **前端无障碍与交互细节打磨**：强化 `#6366f1` / `#b45309` 边框对比度（全面达标 WCAG 2.1 AA 1.4.11）、HITL 断连回退后审批自动重连 SSE、增加中文输入法 `isComposing` 保护与 `RunManager` 崩溃恢复/Phase 2 过期回归测试。
+
+
