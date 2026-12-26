@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "labflow-agent-mcp": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "D:/labflow-agent-harness",
+        "run",
+        "labflow-agent",
+        "mcp"
+      ],
+      "env": {
+        "PYTHONUTF8": "1",
+        "HARNESS_WORKSPACE_DIR": "D:/labflow-agent-harness",
+        "LABFLOW_MODE": "sandbox",
+        "LABFLOW_BASE_URL": "http://127.0.0.1:3000"
+      }
+    }
+  }
+}
