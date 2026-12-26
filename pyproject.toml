@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "labflow-agent-harness"
+version = "0.1.0"
+description = "LabFlow Agent Harness — 《Internet应用开发》(23306046) 作业 2：MCP 2.3.0 + Skills 渐进式披露 + LLM Wiki + FastAPI SSE + HITL 硬护栏"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.20.0,<1.0.0",
+    "fastapi>=0.115.0,<1.0.0",
+    "httpx>=0.28.0,<1.0.0",
+    "mcp==2.3.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.7.0,<3.0.0",
+    "pyyaml>=6.0.2,<7.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0,<2.0.0",
+    "pytest>=8.3.0,<9.0.0",
+    "pytest-asyncio>=0.25.0,<1.0.0",
+    "ruff>=0.9.0,<1.0.0",
+    "types-pyyaml>=6.0.12.20241230",
+]
+
+[project.scripts]
+labflow-agent = "labflow_agent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/labflow_agent"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-ra -q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "S"]
+ignore = [
+    "S101", # pytest asserts
+    "S105", # hardcoded token names / demo defaults
+    "S106",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["labflow_agent"]
+warn_unused_ignores = true
+disallow_untyped_defs = true

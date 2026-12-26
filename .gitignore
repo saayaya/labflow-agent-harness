@@ -1,0 +1,26 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Local SQLite runtime databases (WAL / SHM)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Runtime logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
+.vscode/settings.json
