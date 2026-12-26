@@ -1,0 +1,71 @@
+### LabFlow Agent Harness REST & SSE API 示例（VS Code REST Client / JetBrains HTTP Client）
+@baseUrl = http://127.0.0.1:8000
+
+### 1. 服务健康检查（含 SQLite WAL、Skills Token 节省与作业 1 公开健康探针）
+GET {{baseUrl}}/api/v1/health
+Accept: application/json
+
+### 2. 查看 Skills 三层渐进式披露目录与 Token 节省对比
+GET {{baseUrl}}/api/v1/skills
+Accept: application/json
+
+### 3. 按需加载技能 L2 SKILL.md 与 L3 references/template.md
+GET {{baseUrl}}/api/v1/skills/weekly-standup?ref=template.md
+Accept: application/json
+
+### 4. 查看 LLM Wiki 全量索引与冲突状态
+GET {{baseUrl}}/api/v1/wiki
+Accept: application/json
+
+### 5. SQLite FTS5 trigram + LIKE 中文混合检索（支持 1-2 字短词）
+POST {{baseUrl}}/api/v1/wiki/search
+Content-Type: application/json
+
+{
+  "query": "安全",
+  "top_k": 5
+}
+
+### 6. 发起一次课题组周报 ReAct 运行
+# @name standupRun
+POST {{baseUrl}}/api/v1/runs
+Content-Type: application/json
+
+{
+  "prompt": "请为 AI-02 课题组生成本周进展与风险预警周报",
+  "session_id": "rest-client-demo"
+}
+
+### 7. 订阅该 Run 的零丢包 SSE 流（支持 Last-Event-ID 断线续传）
+GET {{baseUrl}}/api/v1/runs/{{standupRun.response.body.data.id}}/stream
+Accept: text/event-stream
+
+### 8. 发起高危删除任务（触发 HITL 硬护栏挂起 WAITING_APPROVAL）
+# @name hitlRun
+POST {{baseUrl}}/api/v1/runs
+Content-Type: application/json
+
+{
+  "prompt": "请删除已逾期任务 #7",
+  "session_id": "hitl-demo"
+}
+
+### 9. 查询 Run 详情与待审批单 ID
+GET {{baseUrl}}/api/v1/runs/{{hitlRun.response.body.data.id}}
+Accept: application/json
+
+### 10. 人类拒绝（或改为 /approve 批准）高危操作
+POST {{baseUrl}}/api/v1/runs/{{hitlRun.response.body.data.id}}/reject
+Content-Type: application/json
+
+{
+  "approval_id": "REPLACE_WITH_APPROVAL_ID"
+}
+
+### 11. 查看安全审计日志与双通道审批历史
+GET {{baseUrl}}/api/v1/audit?limit=30
+Accept: application/json
+
+### 12. 获取外部 MCP 2.3.0 宿主接入配置模板
+GET {{baseUrl}}/api/v1/mcp-config
+Accept: application/json
