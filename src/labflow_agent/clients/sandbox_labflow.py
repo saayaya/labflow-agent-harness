@@ -45,6 +45,10 @@ def _make_excerpt(md: str, max_len: int = 180) -> str:
     return f"{compact[:max_len]}…" if len(compact) > max_len else compact
 
 
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 class SandboxLabFlowClient:
     """零外部依赖的同构沙盒实现，与作业 1 SQLite 演示数据及 RBAC 规则完全一致。"""
 
@@ -290,8 +294,12 @@ class SandboxLabFlowClient:
         """
         params: list[object] = []
         if q and q.strip():
-            like = f"%{q.strip()}%"
-            sql += " WHERE t.code LIKE ? OR t.name LIKE ? OR t.location LIKE ?"
+            like = f"%{_escape_like(q.strip())}%"
+            sql += (
+                " WHERE t.code LIKE ? ESCAPE '\\'"
+                " OR t.name LIKE ? ESCAPE '\\'"
+                " OR t.location LIKE ? ESCAPE '\\'"
+            )
             params.extend([like, like, like])
         sql += " ORDER BY t.id ASC;"
 
@@ -322,24 +330,30 @@ class SandboxLabFlowClient:
         limit: int = 50,
     ) -> list[TaskItem]:
         await self.ensure_seeded()
-        like_q = f"%{q.strip()}%" if q and q.strip() else None
+        like_q = f"%{_escape_like(q.strip())}%" if q and q.strip() else None
+        exclude_done = 1 if (overdue or due_before is not None) else 0
         sql = """
             SELECT st.*, t.code AS team_code
             FROM sandbox_tasks st
             JOIN sandbox_teams t ON t.id = st.team_id
             WHERE (st.team_id = ? OR st.creator_id = ? OR st.assignee_id = ?)
+              AND (? = 0 OR st.status != 'DONE')
               AND (? IS NULL OR st.status = ?)
               AND (? IS NULL OR st.priority = ?)
-              AND (? IS NULL OR st.title LIKE ? OR st.description LIKE ?)
+              AND (
+                  ? IS NULL
+                  OR st.title LIKE ? ESCAPE '\\'
+                  OR st.description LIKE ? ESCAPE '\\'
+              )
             ORDER BY CASE WHEN st.due_date IS NULL THEN 1 ELSE 0 END ASC,
                      st.due_date ASC,
-                     st.updated_at DESC
-            LIMIT ?;
+                     st.updated_at DESC;
         """
         params: list[object] = [
             AGENT_TEAM_ID,
             AGENT_USER_ID,
             AGENT_USER_ID,
+            exclude_done,
             status,
             status,
             priority,
@@ -347,19 +361,18 @@ class SandboxLabFlowClient:
             like_q,
             like_q,
             like_q,
-            max(1, min(limit, 100)),
         ]
 
         async with self._db.connect() as conn, conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
 
-        now_dt = datetime.now(BEIJING_TZ)
         due_before_dt: datetime | None = None
         if due_before:
             due_before_dt = datetime.fromisoformat(
                 normalize_iso_datetime(due_before).replace("Z", "+00:00")
             )
 
+        max_rows = max(1, min(limit, 100))
         items: list[TaskItem] = []
         for r in rows:
             due_val = str(r["due_date"]) if r["due_date"] is not None else None
@@ -372,6 +385,8 @@ class SandboxLabFlowClient:
                 if not due_val or st_status == "DONE":
                     continue
                 due_dt = datetime.fromisoformat(due_val.replace("Z", "+00:00"))
+                if due_dt.tzinfo is None:
+                    due_dt = due_dt.replace(tzinfo=BEIJING_TZ)
                 if due_dt > due_before_dt:
                     continue
 
@@ -395,7 +410,8 @@ class SandboxLabFlowClient:
                     is_overdue=item_overdue if due_val else False,
                 )
             )
-        _ = now_dt
+            if len(items) >= max_rows:
+                break
         return items
 
     async def get_task(self, task_id: int) -> TaskItem | None:
@@ -504,15 +520,19 @@ class SandboxLabFlowClient:
         limit: int = 50,
     ) -> list[DocSummaryItem]:
         await self.ensure_seeded()
-        like_q = f"%{q.strip()}%" if q and q.strip() else None
-        like_tag = f"%,{tag.strip()},%" if tag and tag.strip() else None
+        like_q = f"%{_escape_like(q.strip())}%" if q and q.strip() else None
+        like_tag = f"%,{_escape_like(tag.strip())},%" if tag and tag.strip() else None
         sql = """
             SELECT sd.*, t.code AS team_code
             FROM sandbox_docs sd
             JOIN sandbox_teams t ON t.id = sd.team_id
             WHERE (sd.is_public = 1 OR sd.team_id = ?)
-              AND (? IS NULL OR sd.title LIKE ? OR sd.content_md LIKE ?)
-              AND (? IS NULL OR (',' || sd.tags_csv || ',') LIKE ?)
+              AND (
+                  ? IS NULL
+                  OR sd.title LIKE ? ESCAPE '\\'
+                  OR sd.content_md LIKE ? ESCAPE '\\'
+              )
+              AND (? IS NULL OR (',' || sd.tags_csv || ',') LIKE ? ESCAPE '\\')
             ORDER BY sd.updated_at DESC
             LIMIT ?;
         """

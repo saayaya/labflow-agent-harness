@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -11,8 +12,11 @@ from pydantic import BaseModel, Field
 
 from labflow_agent.clients.base import BEIJING_TZ, LabFlowClient, LabFlowError
 from labflow_agent.db import HarnessDatabase
+from labflow_agent.harness.guardrails import check_no_symlink_components
 
-SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
+SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,78}[a-z0-9]$")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
+DOC_REF_RE = re.compile(r"\[doc:([a-z0-9-]+)\]")
 WINDOWS_RESERVED_NAMES = frozenset(
     {
         "con",
@@ -41,11 +45,16 @@ FACT_PATTERNS: dict[str, re.Pattern[str]] = {
 QUERY_SPLIT_RE = re.compile(r"[\s,，。；;、/|()\[\]{}\"'`<>:：!?！？+]+")
 
 
-def validate_safe_slug(slug: str) -> str:
+def validate_safe_slug(slug: str, *, allow_index: bool = False) -> str:
     cleaned = slug.strip().lower()
-    if not SAFE_SLUG_RE.match(cleaned) or cleaned in WINDOWS_RESERVED_NAMES or cleaned == "index":
+    is_forbidden_index = (not allow_index) and cleaned == "index"
+    if (
+        not SAFE_SLUG_RE.match(cleaned)
+        or cleaned in WINDOWS_RESERVED_NAMES
+        or is_forbidden_index
+    ):
         raise ValueError(
-            "slug 仅允许 3-64 位小写字母、数字与连字符，且不能为 index 或系统保留名"
+            "slug 仅允许 3-80 位小写字母、数字与连字符，且不能为保留名"
         )
     return cleaned
 
@@ -120,11 +129,11 @@ class WikiStore:
     def _safe_child_md(self, parent: Path, slug: str) -> Path:
         safe_slug = validate_safe_slug(slug)
         parent_resolved = parent.resolve()
-        target = (parent_resolved / f"{safe_slug}.md").resolve()
+        raw_target = parent / f"{safe_slug}.md"
+        check_no_symlink_components(raw_target, parent_resolved)
+        target = raw_target.resolve()
         if not target.is_relative_to(parent_resolved):
             raise ValueError("检测到非法路径穿越")
-        if target.exists() and target.is_symlink():
-            raise ValueError("拒绝访问符号链接文件")
         return target
 
     async def _upsert_index_row(
@@ -190,15 +199,24 @@ class WikiStore:
                 text = path.read_text(encoding="utf-8")
                 title = _extract_heading_title(text, slug)
                 mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=BEIJING_TZ).isoformat()
-                has_conflict = "CONFLICT" in text
+                has_conflict = src_type == "wiki" and "[!WARNING] CONFLICT" in text
+                tags = [src_type]
+                source_refs: list[str] = []
+                if src_type == "wiki":
+                    if has_conflict:
+                        tags.append("conflict")
+                    for ln in text.splitlines()[:8]:
+                        if "来源引用" in ln:
+                            source_refs = list(dict.fromkeys(DOC_REF_RE.findall(ln)))
+                            break
                 await self._upsert_index_row(
                     slug=slug,
                     title=title,
                     source_type=src_type,
-                    tags=[src_type],
+                    tags=tags,
                     body=text,
                     has_conflict=has_conflict,
-                    source_refs=[],
+                    source_refs=source_refs,
                     updated_at=mtime,
                 )
                 count += 1
@@ -228,7 +246,7 @@ class WikiStore:
 
     async def search(self, query: str, top_k: int = 5) -> list[WikiSearchHit]:
         """中文安全混合检索：≥3 字走 FTS5 trigram BM25，1-2 字短词及标签走转义 LIKE 融合去重。"""
-        cleaned = query.strip()[:120]
+        cleaned = CONTROL_CHAR_RE.sub(" ", query).strip()[:120]
         if not cleaned:
             return []
         k = max(1, min(top_k, 20))
@@ -241,34 +259,41 @@ class WikiStore:
         rows_by_slug: dict[str, tuple[str, str, str, str, int]] = {}
 
         async with self._db.connect() as conn:
-            # 1) FTS5 trigram BM25（仅对 >=3 字符的词项，且每词用双引号安全转义防语法错误）
+            # 1) FTS5 trigram BM25（仅对 >=3 字符的词项，每词双引号安全转义；rank 越负越相关）
             fts_terms = [t for t in raw_terms if len(t) >= 3][:6]
             if fts_terms:
                 safe_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in fts_terms)
-                async with conn.execute(
-                    """
-                    SELECT d.slug, d.title, d.source_type, d.tags_csv, d.body, d.has_conflict,
-                           bm25(wiki_fts) AS rank
-                    FROM wiki_fts
-                    JOIN wiki_docs d ON d.slug = wiki_fts.slug
-                    WHERE wiki_fts MATCH ?
-                    ORDER BY rank ASC
-                    LIMIT ?;
-                    """,
-                    (safe_expr, k * 2),
-                ) as cur:
-                    for row in await cur.fetchall():
-                        slug = str(row["slug"])
-                        # SQLite bm25 越小（越负）越相关，转为正分
-                        bm_score = 10.0 / (1.0 + abs(float(row["rank"])))
-                        scores[slug] = scores.get(slug, 0.0) + bm_score
-                        rows_by_slug[slug] = (
-                            str(row["title"]),
-                            str(row["source_type"]),
-                            str(row["tags_csv"]),
-                            str(row["body"]),
-                            int(row["has_conflict"]),
-                        )
+                try:
+                    async with conn.execute(
+                        """
+                        SELECT d.slug, d.title, d.source_type, d.tags_csv, d.body, d.has_conflict,
+                               bm25(wiki_fts) AS rank
+                        FROM wiki_fts
+                        JOIN wiki_docs d ON d.slug = wiki_fts.slug
+                        WHERE wiki_fts MATCH ?
+                        ORDER BY rank ASC
+                        LIMIT ?;
+                        """,
+                        (safe_expr, k * 2),
+                    ) as cur:
+                        for row in await cur.fetchall():
+                            slug = str(row["slug"])
+                            rank_val = float(row["rank"])
+                            # SQLite bm25() 越负相关性越高，单调递增映射至 (0, 10)
+                            if rank_val < 0:
+                                bm_score = 10.0 * abs(rank_val) / (1.0 + abs(rank_val))
+                            else:
+                                bm_score = 1.0 / (1.0 + rank_val)
+                            scores[slug] = scores.get(slug, 0.0) + bm_score
+                            rows_by_slug[slug] = (
+                                str(row["title"]),
+                                str(row["source_type"]),
+                                str(row["tags_csv"]),
+                                str(row["body"]),
+                                int(row["has_conflict"]),
+                            )
+                except sqlite3.OperationalError:
+                    pass
 
             # 2) 短词（1-2 字中文如“安全”“渲染”）与标签/标题精确 LIKE 融合召回
             for term in raw_terms[:6]:
@@ -362,7 +387,7 @@ class WikiStore:
         ]
 
     async def get_doc(self, slug: str) -> WikiDocRecord | None:
-        safe = validate_safe_slug(slug)
+        safe = validate_safe_slug(slug, allow_index=True)
         async with self._db.connect() as conn, conn.execute(
             """
             SELECT slug, title, source_type, tags_csv, body,
@@ -388,7 +413,11 @@ class WikiStore:
 
     def read_index_markdown(self) -> str:
         idx = self._wiki_dir / "index.md"
-        if idx.is_file() and not idx.is_symlink():
+        try:
+            check_no_symlink_components(idx, self._wiki_dir)
+        except ValueError:
+            return "# LabFlow LLM Wiki 索引目录\n\n（索引路径安全校验未通过）\n"
+        if idx.is_file():
             return idx.read_text(encoding="utf-8")
         return "# LabFlow LLM Wiki 索引目录\n\n（暂无已编译维基页）\n"
 
@@ -541,4 +570,6 @@ class WikiStore:
             )
             lines.append(f"- [[{d.slug}]] — {d.title}{badge}{refs}")
         lines.append("")
-        (self._wiki_dir / "index.md").write_text("\n".join(lines), encoding="utf-8")
+        idx_path = self._wiki_dir / "index.md"
+        check_no_symlink_components(idx_path, self._wiki_dir)
+        idx_path.write_text("\n".join(lines), encoding="utf-8")

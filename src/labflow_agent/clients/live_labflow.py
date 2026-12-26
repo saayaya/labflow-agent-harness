@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 
@@ -106,6 +107,7 @@ class LiveLabFlowClient:
         self._password = password
         self._token: str | None = None
         self._login_lock = asyncio.Lock()
+        self._transport = transport
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             follow_redirects=False,
@@ -113,20 +115,33 @@ class LiveLabFlowClient:
             transport=transport,
         )
 
-    async def _login(self, force_refresh: bool = False) -> str:
+    async def _login(self, *, failed_token: str | None = None) -> str:
         async with self._login_lock:
-            if self._token and not force_refresh:
+            # 单飞判定：若已有有效令牌，且（非刷新请求 或 已被其他协程抢先刷新）则直接复用
+            if self._token and (failed_token is None or self._token != failed_token):
                 return self._token
-            res = await self._client.post(
-                "/api/v1/auth/login",
-                json={
-                    "email": self._email,
-                    "password": self._password,
-                    "includeToken": True,
-                },
-            )
-            # 清理 Set-Cookie，确保后续所有调用严格走 Bearer 通道而不混入 Cookie
-            self._client.cookies.clear()
+            # 使用独立一次性短连接登录，避免 Set-Cookie 污染主业务连接池
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                follow_redirects=False,
+                timeout=httpx.Timeout(15.0, connect=5.0),
+                transport=self._transport,
+            ) as auth_client:
+                try:
+                    res = await auth_client.post(
+                        "/api/v1/auth/login",
+                        json={
+                            "email": self._email,
+                            "password": self._password,
+                            "includeToken": True,
+                        },
+                    )
+                except httpx.HTTPError as exc:
+                    raise LabFlowError(
+                        503,
+                        "UPSTREAM_UNREACHABLE",
+                        f"无法连接作业 1 登录接口 ({self._base_url}): {exc}",
+                    ) from exc
             payload = self._unwrap(res)
             token = payload.get("token") if isinstance(payload, dict) else None
             if not isinstance(token, str) or not token:
@@ -169,9 +184,10 @@ class LiveLabFlowClient:
         json_body: dict[str, Any] | None = None,
     ) -> Any:
         headers: dict[str, str] = {}
+        used_token: str | None = None
         if auth:
-            token = await self._login(force_refresh=False)
-            headers["Authorization"] = f"Bearer {token}"
+            used_token = await self._login()
+            headers["Authorization"] = f"Bearer {used_token}"
 
         try:
             res = await self._client.request(
@@ -195,15 +211,22 @@ class LiveLabFlowClient:
             except Exception:
                 err_code = ""
             if err_code in ("TOKEN_EXPIRED", "UNAUTHORIZED"):
-                new_token = await self._login(force_refresh=True)
+                new_token = await self._login(failed_token=used_token)
                 headers["Authorization"] = f"Bearer {new_token}"
-                res = await self._client.request(
-                    method,
-                    path,
-                    params=params,
-                    json=json_body,
-                    headers=headers,
-                )
+                try:
+                    res = await self._client.request(
+                        method,
+                        path,
+                        params=params,
+                        json=json_body,
+                        headers=headers,
+                    )
+                except httpx.HTTPError as exc:
+                    raise LabFlowError(
+                        503,
+                        "UPSTREAM_UNREACHABLE",
+                        f"作业 1 刷新令牌后重试失败 ({self._base_url}): {exc}",
+                    ) from exc
 
         return self._unwrap(res)
 
@@ -329,7 +352,8 @@ class LiveLabFlowClient:
         return [_parse_doc_summary(r) for r in (data if isinstance(data, list) else [])]
 
     async def get_doc(self, slug: str) -> DocDetailItem:
-        data = await self._request("GET", f"/api/v1/docs/{slug}", auth=True)
+        safe_slug = quote(slug.strip(), safe="")
+        data = await self._request("GET", f"/api/v1/docs/{safe_slug}", auth=True)
         summary = _parse_doc_summary(data)
         return DocDetailItem(
             **summary.model_dump(),

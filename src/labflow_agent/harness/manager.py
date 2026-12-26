@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+import logging
+from collections.abc import Callable, Coroutine
 from datetime import datetime
 from typing import Any
 
@@ -13,7 +14,7 @@ from labflow_agent.clients.sandbox_labflow import SandboxLabFlowClient
 from labflow_agent.config import Settings
 from labflow_agent.db import HarnessDatabase
 from labflow_agent.harness.context import ContextBuilder
-from labflow_agent.harness.guardrails import AuditLogger, HitlApprovalService
+from labflow_agent.harness.guardrails import AuditLogger, GuardrailError, HitlApprovalService
 from labflow_agent.harness.llm_client import DemoLLMClient, LLMClient, OpenAICompatibleLLMClient
 from labflow_agent.harness.loop import ReActHarnessEngine, RunEventBus
 from labflow_agent.harness.models import RunSummary
@@ -21,13 +22,15 @@ from labflow_agent.harness.skill_loader import SkillLoader
 from labflow_agent.tools.registry import ToolRegistry
 from labflow_agent.wiki.store import WikiStore
 
+logger = logging.getLogger("labflow_agent.manager")
+
 
 class RunManager:
     """
     统一装配并托管 Harness 全部运行时组件：
     - 持有后台 asyncio.Task 强引用，防 GC 意外销毁；
-    - 并发信号量（MAX_CONCURRENT_RUNS）与超时硬约束（RUN_TIMEOUT_SECONDS）；
-    - 启动恢复上次异常中断的僵尸 RUNNING 任务（保留 WAITING_APPROVAL 真检查点）。
+    - 并发信号量（MAX_CONCURRENT_RUNS）、排队上限与超时硬约束（RUN_TIMEOUT_SECONDS）；
+    - 启动恢复异常中断的僵尸 RUNNING/PENDING 任务（保留 WAITING_APPROVAL 真检查点）。
     """
 
     def __init__(
@@ -80,6 +83,7 @@ class RunManager:
             event_bus=self.event_bus,
         )
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_runs)
+        self._max_queued_tasks = settings.max_concurrent_runs * 4
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def startup(self) -> None:
@@ -90,7 +94,7 @@ class RunManager:
         await self._recover_stale_runs()
 
     async def _recover_stale_runs(self) -> None:
-        """重启自愈：仅清理进程中断遗留的 RUNNING 僵尸行，完整保留 WAITING_APPROVAL 检查点。"""
+        """重启自愈：清理异常中断的 RUNNING/PENDING 僵尸行，完整保留 WAITING_APPROVAL 检查点。"""
         now = datetime.now(BEIJING_TZ).isoformat()
         async with self.db.write_tx() as conn:
             await conn.execute(
@@ -99,28 +103,37 @@ class RunManager:
                 SET status = 'FAILED',
                     error_msg = '服务端重启，上次未完成的运行已自动标记为中止',
                     updated_at = ?
-                WHERE status = 'RUNNING';
+                WHERE status IN ('RUNNING', 'PENDING');
                 """,
                 (now,),
             )
 
-    def _spawn(self, run_id: str, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    def _spawn(
+        self,
+        run_id: str,
+        coro_factory: Callable[[], Coroutine[Any, Any, None]],
+    ) -> asyncio.Task[None]:
         async def _guarded() -> None:
             async with self._semaphore:
                 try:
-                    await asyncio.wait_for(coro, timeout=self.settings.run_timeout_seconds)
+                    await asyncio.wait_for(
+                        coro_factory(),
+                        timeout=self.settings.run_timeout_seconds,
+                    )
                 except TimeoutError:
+                    limit_s = self.settings.run_timeout_seconds
                     await self.engine._fail_run(
                         run_id,
-                        f"运行超过全局超时限制（{self.settings.run_timeout_seconds:.0f}s），已强制熔断。",
+                        f"运行超过全局超时限制（{limit_s:.0f}s），已强制熔断。",
                         "RUN_TIMEOUT",
                     )
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except Exception:
+                    logger.exception("Unhandled exception in run %s", run_id)
                     await self.engine._fail_run(
                         run_id,
-                        f"运行发生未预期异常：{exc}",
+                        "运行期间发生未预期内部错误，已安全中止（详情见服务端日志）。",
                         "UNHANDLED_EXCEPTION",
                     )
 
@@ -130,14 +143,20 @@ class RunManager:
         return task
 
     async def start_run(self, user_prompt: str, session_id: str = "default") -> RunSummary:
+        if len(self._tasks) >= self._max_queued_tasks:
+            raise GuardrailError(
+                429,
+                "SERVER_BUSY",
+                "当前并发排队运行数已达上限，请稍后再试",
+            )
         summary = await self.engine.create_run(user_prompt, session_id=session_id)
-        self._spawn(summary.id, self.engine.execute_run(summary.id))
+        self._spawn(summary.id, lambda: self.engine.execute_run(summary.id))
         return summary
 
     def schedule_resume(self, run_id: str, approval_id: str, approved: bool) -> asyncio.Task[None]:
         return self._spawn(
             run_id,
-            self.engine.resume_after_decision(run_id, approval_id, approved),
+            lambda: self.engine.resume_after_decision(run_id, approval_id, approved),
         )
 
     async def wait_all(self) -> None:

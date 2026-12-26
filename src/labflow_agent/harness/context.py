@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from labflow_agent.clients.base import BEIJING_TZ
+from labflow_agent.harness.guardrails import check_no_symlink_components
 from labflow_agent.harness.models import AgentStatusBar
 from labflow_agent.harness.skill_loader import SkillLoader, estimate_tokens
 
@@ -24,11 +25,16 @@ class ContextBuilder:
         self._memory_dir = memory_dir.resolve()
         self._skills = skill_loader
 
-    def _safe_read_markdown(self, path: Path, max_chars: int = 3000) -> str:
-        resolved = path.resolve()
-        if not resolved.is_relative_to(self._workspace_dir):
+    def _safe_read_markdown(self, path: Path, root: Path, max_chars: int = 3000) -> str:
+        root_resolved = root.resolve()
+        try:
+            check_no_symlink_components(path, root_resolved)
+        except ValueError:
             return ""
-        if not resolved.is_file() or resolved.is_symlink():
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            return ""
+        if not resolved.is_file():
             return ""
         text = resolved.read_text(encoding="utf-8").strip()
         if len(text) > max_chars:
@@ -36,11 +42,17 @@ class ContextBuilder:
         return text
 
     def load_memory_snapshot(self) -> dict[str, str]:
-        """供系统提示注入与 Web 控制台 `/api/v1/memory` 只读审计展示。"""
+        """供系统提示注入与 Web 控制台 `/api/v1/memory` 只读审计展示（严格限制各自根边界）。"""
         return {
-            "agents_md": self._safe_read_markdown(self._workspace_dir / "AGENTS.md", 2400),
-            "user_md": self._safe_read_markdown(self._memory_dir / "USER.md", 1600),
-            "memory_md": self._safe_read_markdown(self._memory_dir / "MEMORY.md", 1600),
+            "agents_md": self._safe_read_markdown(
+                self._workspace_dir / "AGENTS.md", self._workspace_dir, 2400
+            ),
+            "user_md": self._safe_read_markdown(
+                self._memory_dir / "USER.md", self._memory_dir, 1600
+            ),
+            "memory_md": self._safe_read_markdown(
+                self._memory_dir / "MEMORY.md", self._memory_dir, 1600
+            ),
         }
 
     def build_system_prompt(self, untrusted_nonce: str) -> tuple[str, dict[str, int]]:

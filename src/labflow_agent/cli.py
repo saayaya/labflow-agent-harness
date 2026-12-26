@@ -59,7 +59,11 @@ async def _cmd_run(prompt: str, auto_reject: bool = False) -> int:
             print("未找到运行记录", file=sys.stderr)
             return 1
 
-        if detail.status == "WAITING_APPROVAL" and detail.pending_approval is not None:
+        while (
+            detail is not None
+            and detail.status == "WAITING_APPROVAL"
+            and detail.pending_approval is not None
+        ):
             apr = detail.pending_approval
             print("\n[HITL 硬护栏触发] 高危操作等待人工确认：")
             print(f"  工具: {apr.tool_name} | 审批单: {apr.id}")

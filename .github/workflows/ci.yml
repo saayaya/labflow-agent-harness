@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   verify:
-    name: Lint, Strict Typecheck & Pytest (Python 3.12 + uv)
-    runs-on: ubuntu-latest
+    name: Verify (${{ matrix.os }}, Python 3.12 + uv)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,4 +40,6 @@ jobs:
         run: uv run mypy src
 
       - name: Run full test suite (Wiki FTS5, MCP 2.3.0 stdio, Guardrails, FastAPI SSE/HITL)
+        env:
+          PYTHONUTF8: "1"
         run: uv run pytest -v

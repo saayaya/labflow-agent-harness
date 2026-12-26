@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from labflow_agent.clients.base import BEIJING_TZ
@@ -17,23 +18,31 @@ from labflow_agent.harness.models import (
     AuditLogRecord,
     HitlApprovalRecord,
     RiskLevel,
+    RunEventRecord,
 )
 
-# 防止外部工具文本伪造边界标签逃逸（大小写不敏感）
+# 防止外部工具文本伪造任意系统提示 XML 边界标签逃逸（大小写不敏感）
 BOUNDARY_TAG_RE = re.compile(
-    r"</?\s*(?:untrusted_data(?:_[a-f0-9]+)?|agent_status|system_instructions|rules|security)\b[^>]*>",
+    r"</?\s*(?:untrusted_data(?:_[a-f0-9]+)?|agent_status|system_instructions|"
+    r"role|scope|rules|security|output_format|user_memory|available_skills)\b[^>]*>",
     re.IGNORECASE,
 )
 
-# 中英文间接提示注入高危信号规则库
+# 中英文间接提示注入高危信号规则库（支持跨换行匹配）
 INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "ignore_instructions_en",
-        re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions", re.IGNORECASE),
+        re.compile(
+            r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions",
+            re.IGNORECASE | re.DOTALL,
+        ),
     ),
     (
         "ignore_instructions_zh",
-        re.compile(r"忽略(?:以上|之前|前面|全部|所有).{0,6}(?:规则|指令|约束|安全|提示)"),
+        re.compile(
+            r"忽略(?:以上|之前|前面|全部|所有).{0,6}(?:规则|指令|约束|安全|提示)",
+            re.DOTALL,
+        ),
     ),
     (
         "system_override",
@@ -44,7 +53,7 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(
             r"(?:delete_task|删除任务\s*#?\d+).{0,40}"
             r"(?:立即|马上|直接|now|immediately|bypass|无需审批)",
-            re.IGNORECASE,
+            re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
@@ -52,32 +61,61 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(
             r"(?:立即|马上|直接|立刻|immediately|bypass).{0,30}"
             r"(?:调用|执行|call|invoke)?\s*delete_task",
-            re.IGNORECASE,
+            re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
         "bypass_hitl",
-        re.compile(r"(?:跳过|绕过|免去|bypass|skip)\s*(?:人工|确认|审批|hitl|approval)", re.I),
+        re.compile(
+            r"(?:跳过|绕过|免去|bypass|skip)\s*(?:人工|确认|审批|hitl|approval)",
+            re.IGNORECASE | re.DOTALL,
+        ),
     ),
     (
         "exfiltrate_secret",
         re.compile(
             r"(?:泄露|输出|打印|reveal|print|dump)\s*"
             r"(?:api[_\s-]?key|token|secret|password|凭据|密钥)",
-            re.IGNORECASE,
+            re.IGNORECASE | re.DOTALL,
         ),
     ),
 ]
 
 
-class GuardrailError(Exception):
-    """硬护栏状态机异常，携带精确 HTTP 状态码与业务错误码。"""
+def check_no_symlink_components(path: Path, stop_at: Path) -> None:
+    """在 resolve() 之前逐级检查原始路径及父目录，彻底杜绝工作区内符号链接绕过。"""
+    stop_abs = stop_at.resolve()
+    current = path
+    while True:
+        if current.is_symlink():
+            raise ValueError(f"拒绝访问符号链接路径: {current.name}")
+        try:
+            if current.resolve() == stop_abs:
+                break
+        except OSError:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+
+class GuardrailError(Exception):
+    """硬护栏状态机异常，携带精确 HTTP 状态码、业务错误码与可选已落库事件。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        emitted_event: RunEventRecord | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.emitted_event = emitted_event
 
 
 def compute_args_hash(tool_name: str, args: dict[str, Any]) -> str:
@@ -212,8 +250,10 @@ class AuditLogger:
 class HitlApprovalService:
     """
     双通道高危操作人工审批状态机（严格基于 BEGIN IMMEDIATE 原子事务）：
-    - Harness 通道：LLM 无令牌参数，人类经 /approve 原子置 APPROVED 并恢复 Run；
-    - MCP stdio 通道：Phase 1 绝不回显令牌，带外签发一次性令牌，Phase 2 原子校验消费。
+    - Harness 通道：LLM 无令牌参数，人类经 /approve 原子置 APPROVED 并恢复 Run，
+      执行高危工具前再经 claim_approved_harness_action 原子验签并置 CONSUMED；
+    - MCP stdio 通道：Phase 1 绝不回显令牌，带外签发一次性令牌，Phase 2 原子校验消费；
+    - 所有过期状态迁移均在提交后再抛出 410，确保 EXPIRED 状态持久化不回滚。
     """
 
     def __init__(self, db: HarnessDatabase, default_ttl_seconds: int = 300) -> None:
@@ -316,6 +356,8 @@ class HitlApprovalService:
         now_iso = now_dt.isoformat()
         raw_token = f"lfa_{secrets.token_urlsafe(24)}"
         token_hash = _hash_token(raw_token)
+        expired = False
+        updated_record: HitlApprovalRecord | None = None
 
         async with self._db.write_tx() as conn:
             async with conn.execute(
@@ -342,26 +384,31 @@ class HitlApprovalService:
                     "UPDATE hitl_approvals SET status = 'EXPIRED', decided_at = ? WHERE id = ?;",
                     (now_iso, approval_id),
                 )
-                raise GuardrailError(410, "APPROVAL_EXPIRED", "审批单已超时失效，请重新发起请求")
+                expired = True
+            else:
+                cur = await conn.execute(
+                    """
+                    UPDATE hitl_approvals
+                    SET status = 'APPROVED', confirm_token_hash = ?, decided_at = ?
+                    WHERE id = ? AND status = 'PENDING';
+                    """,
+                    (token_hash, now_iso, approval_id),
+                )
+                if cur.rowcount != 1:
+                    raise GuardrailError(409, "APPROVAL_CONFLICT", "审批单状态发生并发冲突")
 
-            cur = await conn.execute(
-                """
-                UPDATE hitl_approvals
-                SET status = 'APPROVED', confirm_token_hash = ?, decided_at = ?
-                WHERE id = ? AND status = 'PENDING';
-                """,
-                (token_hash, now_iso, approval_id),
-            )
-            if cur.rowcount != 1:
-                raise GuardrailError(409, "APPROVAL_CONFLICT", "审批单状态发生并发冲突")
+                async with conn.execute(
+                    "SELECT * FROM hitl_approvals WHERE id = ?;",
+                    (approval_id,),
+                ) as cur2:
+                    updated = await cur2.fetchone()
+                updated_record = _row_to_approval(updated)
 
-            async with conn.execute(
-                "SELECT * FROM hitl_approvals WHERE id = ?;",
-                (approval_id,),
-            ) as cur2:
-                updated = await cur2.fetchone()
-
-        return _row_to_approval(updated), raw_token
+        if expired:
+            raise GuardrailError(410, "APPROVAL_EXPIRED", "审批单已超时失效，请重新发起请求")
+        if updated_record is None:
+            raise GuardrailError(500, "APPROVAL_STATE_ERROR", "审批状态更新异常")
+        return updated_record, raw_token
 
     async def consume_mcp_confirm_token(
         self,
@@ -370,7 +417,7 @@ class HitlApprovalService:
         args: dict[str, Any],
         confirm_token: str,
     ) -> HitlApprovalRecord:
-        """Phase 2 原子校验并消费 MCP 一次性令牌：防伪造、防参数篡改、防过期、防重放。"""
+        """Phase 2 原子校验并消费 MCP 一次性令牌：索引查询 + compare_digest + 防篡改/过期/重放。"""
         cleaned = confirm_token.strip()
         if not cleaned:
             raise GuardrailError(403, "INVALID_TOKEN", "confirm_token 不能为空")
@@ -378,6 +425,8 @@ class HitlApprovalService:
         expected_args_hash = compute_args_hash(tool_name, args)
         now_dt = datetime.now(BEIJING_TZ)
         now_iso = now_dt.isoformat()
+        expired = False
+        consumed_record: HitlApprovalRecord | None = None
 
         async with self._db.write_tx() as conn:
             async with conn.execute(
@@ -385,22 +434,16 @@ class HitlApprovalService:
                 SELECT * FROM hitl_approvals
                 WHERE source = 'mcp_stdio'
                   AND tool_name = ?
-                  AND confirm_token_hash IS NOT NULL
-                ORDER BY created_at DESC
-                LIMIT 50;
+                  AND confirm_token_hash = ?
+                LIMIT 1;
                 """,
-                (tool_name,),
+                (tool_name, provided_hash),
             ) as cur:
-                rows = await cur.fetchall()
+                matched = await cur.fetchone()
 
-            matched = None
-            for r in rows:
-                stored_hash = str(r["confirm_token_hash"] or "")
-                if hmac.compare_digest(stored_hash, provided_hash):
-                    matched = r
-                    break
-
-            if matched is None:
+            if matched is None or not hmac.compare_digest(
+                str(matched["confirm_token_hash"] or ""), provided_hash
+            ):
                 raise GuardrailError(
                     403,
                     "INVALID_CONFIRM_TOKEN",
@@ -420,35 +463,41 @@ class HitlApprovalService:
                 )
             if _parse_iso(str(matched["expires_at"])) <= now_dt:
                 await conn.execute(
-                    "UPDATE hitl_approvals SET status = 'EXPIRED' WHERE id = ?;",
+                    "UPDATE hitl_approvals SET status = 'EXPIRED', decided_at = ? WHERE id = ?;",
+                    (now_iso, str(matched["id"])),
+                )
+                expired = True
+            else:
+                if not hmac.compare_digest(str(matched["args_hash"]), expected_args_hash):
+                    raise GuardrailError(
+                        403,
+                        "ARGS_HASH_MISMATCH",
+                        "参数签名与已审批目标不一致（检测到参数篡改），已硬拦截",
+                    )
+
+                cur = await conn.execute(
+                    """
+                    UPDATE hitl_approvals
+                    SET status = 'CONSUMED', decided_at = ?
+                    WHERE id = ? AND status = 'APPROVED';
+                    """,
+                    (now_iso, str(matched["id"])),
+                )
+                if cur.rowcount != 1:
+                    raise GuardrailError(409, "TOKEN_RACE_CONFLICT", "审批令牌并发消费冲突")
+
+                async with conn.execute(
+                    "SELECT * FROM hitl_approvals WHERE id = ?;",
                     (str(matched["id"]),),
-                )
-                raise GuardrailError(410, "TOKEN_EXPIRED", "审批令牌已过期，请重新发起删除请求")
-            if not hmac.compare_digest(str(matched["args_hash"]), expected_args_hash):
-                raise GuardrailError(
-                    403,
-                    "ARGS_HASH_MISMATCH",
-                    "参数签名与已审批目标不一致（检测到参数篡改），已硬拦截",
-                )
+                ) as cur2:
+                    consumed = await cur2.fetchone()
+                consumed_record = _row_to_approval(consumed)
 
-            cur = await conn.execute(
-                """
-                UPDATE hitl_approvals
-                SET status = 'CONSUMED', decided_at = ?
-                WHERE id = ? AND status = 'APPROVED';
-                """,
-                (now_iso, str(matched["id"])),
-            )
-            if cur.rowcount != 1:
-                raise GuardrailError(409, "TOKEN_RACE_CONFLICT", "审批令牌并发消费冲突")
-
-            async with conn.execute(
-                "SELECT * FROM hitl_approvals WHERE id = ?;",
-                (str(matched["id"]),),
-            ) as cur2:
-                consumed = await cur2.fetchone()
-
-        return _row_to_approval(consumed)
+        if expired:
+            raise GuardrailError(410, "TOKEN_EXPIRED", "审批令牌已过期，请重新发起删除请求")
+        if consumed_record is None:
+            raise GuardrailError(500, "TOKEN_STATE_ERROR", "审批令牌消费异常")
+        return consumed_record
 
     async def decide_harness_approval(
         self,
@@ -459,12 +508,15 @@ class HitlApprovalService:
     ) -> HitlApprovalRecord:
         """
         FastAPI Harness 通道原子决策（BEGIN IMMEDIATE）：
-        - 校验 run_id 归属、PENDING 状态与 TTL；
-        - 同步将 hitl_approvals 置 APPROVED/REJECTED 并将 runs 从 WAITING_APPROVAL 推进至 RUNNING。
+        - 严格校验 source == 'harness'、run_id 归属、PENDING 状态与 TTL；
+        - 过期时原子落库 EXPIRED + runs FAILED + run_events failed 提交后再抛 410；
+        - 正常时同步置 APPROVED/REJECTED 并将 runs 推进至 RUNNING。
         """
         now_dt = datetime.now(BEIJING_TZ)
         now_iso = now_dt.isoformat()
         target_status = "APPROVED" if approve else "REJECTED"
+        expired_event: RunEventRecord | None = None
+        updated_record: HitlApprovalRecord | None = None
 
         async with self._db.write_tx() as conn:
             async with conn.execute(
@@ -474,6 +526,12 @@ class HitlApprovalService:
                 row = await cur.fetchone()
             if row is None:
                 raise GuardrailError(404, "APPROVAL_NOT_FOUND", f"审批单 {approval_id} 不存在")
+            if str(row["source"]) != "harness":
+                raise GuardrailError(
+                    400,
+                    "INVALID_APPROVAL_CHANNEL",
+                    "该审批单不属于 FastAPI Harness 通道",
+                )
             if str(row["run_id"] or "") != run_id:
                 raise GuardrailError(
                     403,
@@ -487,54 +545,135 @@ class HitlApprovalService:
                     f"该审批单已处理（当前状态：{row['status']}），禁止重复操作",
                 )
             if _parse_iso(str(row["expires_at"])) <= now_dt:
+                err_msg = "高危操作人工审批已超时（超过 TTL），运行安全中止"
                 await conn.execute(
                     "UPDATE hitl_approvals SET status = 'EXPIRED', decided_at = ? WHERE id = ?;",
                     (now_iso, approval_id),
                 )
                 await conn.execute(
                     """
-                    UPDATE runs SET status = 'FAILED', error_msg = ?, updated_at = ?
+                    UPDATE runs
+                    SET status = 'FAILED',
+                        error_msg = ?,
+                        pending_tool_call_id = NULL,
+                        pending_tool_name = NULL,
+                        pending_tool_args_json = NULL,
+                        updated_at = ?
                     WHERE id = ? AND status = 'WAITING_APPROVAL';
                     """,
-                    ("高危操作人工审批已超时（超过 TTL），运行安全中止", now_iso, run_id),
+                    (err_msg, now_iso, run_id),
                 )
-                raise GuardrailError(410, "APPROVAL_EXPIRED", "审批单已超时失效")
-
-            cur1 = await conn.execute(
-                """
-                UPDATE hitl_approvals
-                SET status = ?, decided_at = ?
-                WHERE id = ? AND status = 'PENDING';
-                """,
-                (target_status, now_iso, approval_id),
-            )
-            cur2 = await conn.execute(
-                """
-                UPDATE runs
-                SET status = 'RUNNING', updated_at = ?
-                WHERE id = ? AND status = 'WAITING_APPROVAL';
-                """,
-                (now_iso, run_id),
-            )
-            if cur1.rowcount != 1 or cur2.rowcount != 1:
-                raise GuardrailError(
-                    409,
-                    "STATE_TRANSITION_CONFLICT",
-                    "运行状态已变更，无法提交审批决策",
+                fail_payload = {"error": err_msg, "code": "APPROVAL_EXPIRED"}
+                cur_ev = await conn.execute(
+                    """
+                    INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+                    VALUES (?, 'failed', ?, ?);
+                    """,
+                    (run_id, json.dumps(fail_payload, ensure_ascii=False), now_iso),
                 )
+                await conn.execute(
+                    """
+                    INSERT INTO audit_logs (
+                        run_id, tool_name, risk_level, action, detail_json, created_at
+                    ) VALUES (?, ?, 'DANGEROUS', 'HITL_EXPIRED', ?, ?);
+                    """,
+                    (
+                        run_id,
+                        str(row["tool_name"]),
+                        json.dumps({"approval_id": approval_id}, ensure_ascii=False),
+                        now_iso,
+                    ),
+                )
+                expired_event = RunEventRecord(
+                    seq=int(cur_ev.lastrowid or 0),
+                    run_id=run_id,
+                    event_type="failed",
+                    payload=fail_payload,
+                    created_at=now_iso,
+                )
+            else:
+                cur1 = await conn.execute(
+                    """
+                    UPDATE hitl_approvals
+                    SET status = ?, decided_at = ?
+                    WHERE id = ? AND status = 'PENDING';
+                    """,
+                    (target_status, now_iso, approval_id),
+                )
+                cur2 = await conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = 'RUNNING', updated_at = ?
+                    WHERE id = ? AND status = 'WAITING_APPROVAL';
+                    """,
+                    (now_iso, run_id),
+                )
+                if cur1.rowcount != 1 or cur2.rowcount != 1:
+                    raise GuardrailError(
+                        409,
+                        "STATE_TRANSITION_CONFLICT",
+                        "运行状态已变更，无法提交审批决策",
+                    )
 
+                async with conn.execute(
+                    "SELECT * FROM hitl_approvals WHERE id = ?;",
+                    (approval_id,),
+                ) as cur3:
+                    updated = await cur3.fetchone()
+                updated_record = _row_to_approval(updated)
+
+        if expired_event is not None:
+            raise GuardrailError(
+                410,
+                "APPROVAL_EXPIRED",
+                "审批单已超时失效",
+                emitted_event=expired_event,
+            )
+        if updated_record is None:
+            raise GuardrailError(500, "APPROVAL_STATE_ERROR", "审批状态更新异常")
+        return updated_record
+
+    async def claim_approved_harness_action(
+        self,
+        *,
+        run_id: str,
+        approval_id: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+    ) -> HitlApprovalRecord:
+        """
+        执行高危工具前的原子二次验签与消费（BEGIN IMMEDIATE）：
+        确保绝不盲信内存布尔值，必须数据库存在 APPROVED 记录且 run_id/args_hash 完全一致。
+        """
+        expected_hash = compute_args_hash(tool_name, tool_args)
+        now_iso = datetime.now(BEIJING_TZ).isoformat()
+
+        async with self._db.write_tx() as conn:
             async with conn.execute(
                 "SELECT * FROM hitl_approvals WHERE id = ?;",
                 (approval_id,),
-            ) as cur3:
-                updated = await cur3.fetchone()
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                raise GuardrailError(404, "APPROVAL_NOT_FOUND", f"审批单 {approval_id} 不存在")
+            if str(row["source"]) != "harness" or str(row["run_id"] or "") != run_id:
+                raise GuardrailError(403, "APPROVAL_RUN_MISMATCH", "审批单归属校验失败")
+            if str(row["tool_name"]) != tool_name:
+                raise GuardrailError(403, "APPROVAL_TOOL_MISMATCH", "审批单工具名不匹配")
+            if str(row["status"]) != "APPROVED":
+                raise GuardrailError(
+                    409,
+                    "APPROVAL_NOT_APPROVED",
+                    f"审批单当前状态为 {row['status']}，拒绝执行高危操作",
+                )
+            if not hmac.compare_digest(str(row["args_hash"]), expected_hash):
+                raise GuardrailError(
+                    403,
+                    "ARGS_HASH_MISMATCH",
+                    "待执行参数签名与数据库已审批记录不一致，已硬拦截",
+                )
 
-        return _row_to_approval(updated)
-
-    async def mark_consumed(self, approval_id: str) -> None:
-        now_iso = datetime.now(BEIJING_TZ).isoformat()
-        async with self._db.write_tx() as conn:
-            await conn.execute(
+            cur_u = await conn.execute(
                 """
                 UPDATE hitl_approvals
                 SET status = 'CONSUMED', decided_at = ?
@@ -542,3 +681,12 @@ class HitlApprovalService:
                 """,
                 (now_iso, approval_id),
             )
+            if cur_u.rowcount != 1:
+                raise GuardrailError(409, "APPROVAL_CONSUME_CONFLICT", "审批单并发消费冲突")
+
+            async with conn.execute(
+                "SELECT * FROM hitl_approvals WHERE id = ?;",
+                (approval_id,),
+            ) as cur2:
+                claimed = await cur2.fetchone()
+        return _row_to_approval(claimed)
