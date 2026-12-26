@@ -33,7 +33,7 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "ignore_instructions_zh",
-        re.compile(r"忽略(?:以上|之前|前面|全部|所有)(?:规则|指令|约束|安全|提示)"),
+        re.compile(r"忽略(?:以上|之前|前面|全部|所有).{0,6}(?:规则|指令|约束|安全|提示)"),
     ),
     (
         "system_override",
