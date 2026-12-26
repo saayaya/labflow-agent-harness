@@ -436,7 +436,7 @@ class ReActHarnessEngine:
                     action="HITL_CLAIM_BLOCKED",
                     detail={"approval_id": approval_id, "code": exc.code, "message": exc.message},
                 )
-                await self._fail_run(run_id, f"审批状态复核失败：{exc.message}", exc.code)
+                await self.fail_run(run_id, f"审批状态复核失败：{exc.message}", exc.code)
                 return
 
             try:
@@ -557,7 +557,7 @@ class ReActHarnessEngine:
         while True:
             if consecutive_errors >= self._settings.max_consecutive_errors:
                 limit = self._settings.max_consecutive_errors
-                await self._fail_run(
+                await self.fail_run(
                     run_id,
                     f"连续错误达到熔断上限（{limit} 次），运行已安全中止。",
                     "CIRCUIT_BREAKER_ERRORS",
@@ -565,7 +565,7 @@ class ReActHarnessEngine:
                 return
 
             if step_count >= max_steps:
-                await self._fail_run(
+                await self.fail_run(
                     run_id,
                     f"已达到最大 ReAct 步数预算上限（{max_steps} 步），触发防失控熔断。",
                     "CIRCUIT_BREAKER_MAX_STEPS",
@@ -765,9 +765,19 @@ class ReActHarnessEngine:
 
             # DANGEROUS 级工具：在单一 BEGIN IMMEDIATE 事务内原子创建审批单 + 暂停 Run + 落库事件
             if spec.risk_level == "DANGEROUS":
-                canonical_args, preview = await self._registry.build_dangerous_preview(
-                    tc.name, tc.arguments
-                )
+                try:
+                    canonical_args, preview = await self._registry.build_dangerous_preview(
+                        tc.name, tc.arguments
+                    )
+                except LabFlowError as exc:
+                    canonical_args = {k: v for k, v in tc.arguments.items() if k != "confirm_token"}
+                    preview = {
+                        "task_id": tc.arguments.get("task_id"),
+                        "exists_in_visible_scope": False,
+                        "title": f"任务 #{tc.arguments.get('task_id')}（上游预查失败：{exc.code}）",
+                        "reason": str(tc.arguments.get("reason") or "").strip(),
+                        "warning": f"上游暂不可达（{exc.message}），此删除操作不可逆，请谨慎审批。",
+                    }
                 now_dt = datetime.now(BEIJING_TZ)
                 now_iso = now_dt.isoformat()
                 expires_iso = (
@@ -1059,7 +1069,7 @@ class ReActHarnessEngine:
                 ),
             )
 
-    async def _fail_run(self, run_id: str, error_msg: str, audit_action: str) -> None:
+    async def fail_run(self, run_id: str, error_msg: str, audit_action: str) -> None:
         now = datetime.now(BEIJING_TZ).isoformat()
         fail_payload = {"error": error_msg, "code": audit_action}
         # 同一事务内原子落库 FAILED 状态、failed 事件与审计日志，避免 SSE 竞态漏帧

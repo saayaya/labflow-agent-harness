@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 import uvicorn
@@ -73,11 +74,15 @@ async def _cmd_run(prompt: str, auto_reject: bool = False) -> int:
             else:
                 ans = input("确认批准执行吗？[y/N]: ").strip().lower()
                 approved = ans in ("y", "yes")
-            await mgr.hitl.decide_harness_approval(
-                run_id=summary.id,
-                approval_id=apr.id,
-                approve=approved,
-            )
+            try:
+                await mgr.hitl.decide_harness_approval(
+                    run_id=summary.id,
+                    approval_id=apr.id,
+                    approve=approved,
+                )
+            except GuardrailError as exc:
+                print(f"[拦截] {exc.code}: {exc.message}", file=sys.stderr)
+                return 1
             mgr.schedule_resume(summary.id, apr.id, approved=approved)
             await mgr.wait_all()
             detail = await mgr.engine.get_run_detail(summary.id)
@@ -123,6 +128,14 @@ def main(argv: list[str] | None = None) -> None:
         cfg = get_settings()
         host = args.host or cfg.harness_host
         port = args.port or cfg.harness_port
+        if port != cfg.harness_port:
+            origins = list(cfg.cors_origin_list)
+            for candidate in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+                if candidate not in origins:
+                    origins.append(candidate)
+            os.environ["HARNESS_PORT"] = str(port)
+            os.environ["ALLOWED_ORIGINS"] = ",".join(origins)
+            get_settings.cache_clear()
         uvicorn.run(
             "labflow_agent.api.main:create_app",
             factory=True,

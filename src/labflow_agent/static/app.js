@@ -103,7 +103,7 @@
       if (token.startsWith("**") && token.endsWith("**")) {
         const strong = el("strong");
         const inner = token.slice(2, -2);
-        if (inner.includes("`")) {
+        if (inner.includes("`") || inner.includes("[")) {
           appendInlineMarkdown(strong, inner);
         } else {
           strong.textContent = inner;
@@ -193,6 +193,9 @@
     function flushTable() {
       if (tableRows.length === 0) return;
       const wrap = el("div", "md-table-wrap");
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", "结构化数据表格");
       const table = el("table", "md-table");
       const filtered = tableRows.filter(
         (row) => !/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(row)
@@ -274,7 +277,10 @@
       }
       flushTable();
 
-      if (trimmed.startsWith("#### ")) {
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        flushList();
+        container.appendChild(el("hr", "md-hr"));
+      } else if (trimmed.startsWith("#### ")) {
         flushList();
         const h4 = el("h4");
         appendInlineMarkdown(h4, trimmed.slice(5));
@@ -444,6 +450,10 @@
             approval.id,
             approve ? "人类已批准（执行续跑中）" : "人类已拒绝（目标已保护）"
           );
+          if (state.activeRunId === runId && !state.eventSource) {
+            state.sseRetries = 0;
+            connectStream(runId);
+          }
           refreshAudit();
         } catch (err) {
           approveBtn.disabled = false;
@@ -605,6 +615,14 @@
         closeStream();
         refreshAllPanels();
       } else if (type === "failed") {
+        // 同步禁用当前运行中仍处于待决状态的 HITL 审批按钮（如审批超时）
+        els.chatFeed.querySelectorAll(".hitl-card").forEach((card) => {
+          const actions = card.querySelector(".hitl-actions");
+          if (actions && actions.querySelector("button")) {
+            clearNode(actions);
+            actions.appendChild(el("span", "hitl-decided-note", "审批已中止或超时失效"));
+          }
+        });
         appendSecurityAlert({
           alert: p.code || "RUN_FAILED",
           message: p.error || "运行失败",
@@ -732,7 +750,7 @@
 
       const isActive = detail.status === "RUNNING" || detail.status === "WAITING_APPROVAL";
       els.sendBtn.disabled = isActive;
-      els.runStateIndicator.textContent = `状态：${detail.status}`;
+      els.runStateIndicator.textContent = `状态：${STATUS_LABEL_MAP[detail.status] || detail.status}`;
       if (isActive) {
         // 携带 detail.last_seq 增量订阅，彻底避免已渲染步骤重复回放
         connectStream(detail.id);
@@ -748,9 +766,9 @@
       const h = await apiFetch("/api/v1/health");
       els.pillLlm.textContent = `LLM: ${h.llm_mode} (${h.llm_model})`;
       els.pillLlm.className = "pill pill-ok";
-      const lfStatus = h.labflow_upstream && h.labflow_upstream.reachable ? "已连通" : "未连接";
-      els.pillLabflow.textContent = `LabFlow: ${h.labflow_mode} · ${lfStatus}`;
-      els.pillLabflow.className = "pill pill-ok";
+      const reachable = Boolean(h.labflow_upstream && h.labflow_upstream.reachable);
+      els.pillLabflow.textContent = `LabFlow: ${h.labflow_mode} · ${reachable ? "已连通" : "未连接"}`;
+      els.pillLabflow.className = reachable ? "pill pill-ok" : "pill pill-warn";
       const saved = h.skills_tokens ? h.skills_tokens.saved : 0;
       els.pillTokens.textContent = `Skills L1 节省 ${saved} Tokens`;
     } catch {

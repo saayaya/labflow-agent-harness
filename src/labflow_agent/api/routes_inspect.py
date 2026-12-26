@@ -175,6 +175,7 @@ async def get_mcp_config(request: Request) -> dict[str, Any]:
             if isinstance(env_map, dict):
                 env_map["HARNESS_WORKSPACE_DIR"] = ws_posix
                 env_map["LABFLOW_MODE"] = mgr.settings.labflow_mode
+                env_map["LABFLOW_BASE_URL"] = mgr.settings.labflow_base_url
     else:
         config_obj = {
             "mcpServers": {
@@ -185,6 +186,7 @@ async def get_mcp_config(request: Request) -> dict[str, Any]:
                         "PYTHONUTF8": "1",
                         "HARNESS_WORKSPACE_DIR": ws_posix,
                         "LABFLOW_MODE": mgr.settings.labflow_mode,
+                        "LABFLOW_BASE_URL": mgr.settings.labflow_base_url,
                     },
                 }
             }

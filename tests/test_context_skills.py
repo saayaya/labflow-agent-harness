@@ -10,7 +10,8 @@ import pytest
 
 from labflow_agent.config import Settings
 from labflow_agent.harness.context import ContextBuilder
-from labflow_agent.harness.llm_client import OpenAICompatibleLLMClient
+from labflow_agent.harness.guardrails import check_no_symlink_components
+from labflow_agent.harness.llm_client import LLMError, OpenAICompatibleLLMClient
 from labflow_agent.harness.models import LLMMessage
 from labflow_agent.harness.skill_loader import SkillLoader
 
@@ -156,3 +157,69 @@ async def test_openai_compatible_client_enforces_single_tool_and_parses_calls() 
     assert len(res.tool_calls) == 1
     assert res.tool_calls[0].name == "list_tasks"
     assert res.tool_calls[0].arguments == {"limit": 10}
+
+
+@pytest.mark.asyncio
+async def test_openai_client_error_handling_and_symlink_guard(test_settings: Settings) -> None:
+    def error_500(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="internal failure")
+
+    c500 = OpenAICompatibleLLMClient(
+        base_url="https://api.example.com/v1",
+        api_key="sk-secret",
+        model="deepseek-chat",
+        transport=httpx.MockTransport(error_500),
+    )
+    try:
+        with pytest.raises(LLMError):
+            await c500.chat([LLMMessage(role="user", content="hi")], [])
+    finally:
+        await c500.close()
+
+    def bad_json_args(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_bad",
+                                    "type": "function",
+                                    "function": {"name": "list_tasks", "arguments": "{bad json"},
+                                }
+                            ],
+                        },
+                    }
+                ]
+            },
+        )
+
+    c_bad = OpenAICompatibleLLMClient(
+        base_url="https://api.example.com/v1",
+        api_key="sk-secret",
+        model="deepseek-chat",
+        transport=httpx.MockTransport(bad_json_args),
+    )
+    try:
+        with pytest.raises(LLMError):
+            await c_bad.chat([LLMMessage(role="user", content="hi")], [])
+    finally:
+        await c_bad.close()
+
+    # 校验常规路径合法，且若运行环境允许创建符号链接则严禁通过符号链接逃逸或读取 .env
+    ws = test_settings.workspace_dir
+    check_no_symlink_components(ws / "memory" / "USER.md", ws)
+    secret_env = ws / ".env"
+    secret_env.write_text("LLM_API_KEY=sk-never-leak\n", encoding="utf-8")
+    link_path = ws / "memory" / "leak_link.md"
+    try:
+        link_path.symlink_to(secret_env)
+    except OSError:
+        return
+    with pytest.raises(ValueError, match="符号链接"):
+        check_no_symlink_components(link_path, ws)

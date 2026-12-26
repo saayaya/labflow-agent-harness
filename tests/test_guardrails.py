@@ -206,6 +206,26 @@ async def test_expired_approval_returns_410_and_rbac_403_defense(
             )
         assert exc_unapproved.value.status_code == 409
 
+        # 验证 MCP stdio 通道审批过期同样在 410 后真实提交 EXPIRED（不回滚）
+        mcp_apr = await mgr.hitl.create_pending_approval(
+            run_id=None,
+            source="mcp_stdio",
+            tool_name="delete_task",
+            args={"task_id": 7, "reason": "expire-test"},
+            preview={"task_id": 7},
+            ttl_seconds=60,
+        )
+        async with mgr.db.write_tx() as conn:
+            await conn.execute(
+                "UPDATE hitl_approvals SET expires_at = ? WHERE id = ?;",
+                (past, mcp_apr.id),
+            )
+        with pytest.raises(GuardrailError) as exc_mcp_exp:
+            await mgr.hitl.issue_mcp_confirm_token(mcp_apr.id)
+        assert exc_mcp_exp.value.status_code == 410
+        mcp_after = await mgr.hitl.get_approval(mcp_apr.id)
+        assert mcp_after is not None and mcp_after.status == "EXPIRED"
+
         # 2) 验证 RBAC 纵深防御：即使人工批准删除非本人创建的任务 #1，沙盒也按作业 1 规则 403 拦死
         s2 = await mgr.start_run("请删除任务 #1")
         await mgr.wait_all()

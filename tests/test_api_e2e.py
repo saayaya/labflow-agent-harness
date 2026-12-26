@@ -41,20 +41,33 @@ async def test_health_csp_origin_guard_and_api_key(test_settings: Settings) -> N
             assert home.headers.get("x-frame-options") == "DENY"
             assert home.headers.get("x-content-type-options") == "nosniff"
 
-            # 2) 健康检查接口公开可访问，但开启 HARNESS_API_KEY 后敏感 GET 须携带密钥
+            # 2) 健康检查接口公开可访问，但开启 HARNESS_API_KEY 后其余 /api/v1/* 均须携带密钥
             health = await c.get("/api/v1/health")
             assert health.status_code == 200
             hdata = health.json()["data"]
             assert hdata["mcp_sdk"] == "2.3.0"
             assert hdata["db"]["connected"] is True
 
-            unauth_audit = await c.get("/api/v1/audit")
-            assert unauth_audit.status_code == 401
-            assert unauth_audit.headers.get("x-frame-options") == "DENY"
-            assert "script-src 'self'" in unauth_audit.headers.get("content-security-policy", "")
+            # CORS 预检 OPTIONS 放行并返回允许来源头（不被 401 阻断）
+            preflight = await c.options(
+                "/api/v1/runs",
+                headers={
+                    "Origin": "http://127.0.0.1:8000",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type, X-API-Key",
+                },
+            )
+            assert preflight.status_code == 200
+            assert preflight.headers.get("access-control-allow-origin") == "http://127.0.0.1:8000"
 
-            auth_audit = await c.get("/api/v1/audit", headers={"X-API-Key": "secret-ops-key"})
-            assert auth_audit.status_code == 200
+            for protected in ("/api/v1/audit", "/api/v1/wiki", "/api/v1/mcp-config"):
+                unauth = await c.get(protected)
+                assert unauth.status_code == 401
+                assert unauth.headers.get("x-frame-options") == "DENY"
+                assert "script-src 'self'" in unauth.headers.get("content-security-policy", "")
+
+            auth_wiki = await c.get("/api/v1/wiki", headers={"X-API-Key": "secret-ops-key"})
+            assert auth_wiki.status_code == 200
 
             # 3) 跨站 Origin 写请求必须被 403 ORIGIN_FORBIDDEN 拦死
             evil = await c.post(
@@ -69,16 +82,17 @@ async def test_health_csp_origin_guard_and_api_key(test_settings: Settings) -> N
             no_key = await c.post("/api/v1/runs", json={"prompt": "无密钥测试"})
             assert no_key.status_code == 401
 
-            # 5) 非 JSON 请求体返回 415
-            bad_ct = await c.post(
-                "/api/v1/runs",
-                headers={
-                    "X-API-Key": "secret-ops-key",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-                content="prompt=form-csrf",
-            )
-            assert bad_ct.status_code == 415
+            # 5) 非 JSON 请求体与伪造子串 media type 均返回 415
+            for bad_header in (
+                "application/x-www-form-urlencoded",
+                "text/plain; x=application/json",
+            ):
+                bad_ct = await c.post(
+                    "/api/v1/runs",
+                    headers={"X-API-Key": "secret-ops-key", "Content-Type": bad_header},
+                    content="prompt=form-csrf",
+                )
+                assert bad_ct.status_code == 415
 
 
 @pytest.mark.asyncio
