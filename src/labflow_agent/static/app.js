@@ -111,11 +111,12 @@
     }
   }
 
-  // 安全块级 Markdown 渲染（零 innerHTML）
+  // 安全块级 Markdown 渲染（零 innerHTML，支持标题/列表/引用/代码块/安全表格）
   function renderSafeMarkdown(text) {
     const container = el("div", "md-body");
     const lines = String(text || "").split(/\r?\n/);
     let ul = null;
+    let tableRows = [];
     let inCode = false;
     let codeBuf = [];
 
@@ -126,9 +127,33 @@
       }
     }
 
+    function flushTable() {
+      if (tableRows.length === 0) return;
+      const table = el("table", "md-table");
+      const filtered = tableRows.filter((row) => !/^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(row));
+      filtered.forEach((rawRow, rowIdx) => {
+        const cells = rawRow
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim());
+        const tr = el("tr");
+        const cellTag = rowIdx === 0 ? "th" : "td";
+        for (const cellText of cells) {
+          const cell = el(cellTag);
+          appendInlineMarkdown(cell, cellText);
+          tr.appendChild(cell);
+        }
+        table.appendChild(tr);
+      });
+      container.appendChild(table);
+      tableRows = [];
+    }
+
     for (const rawLine of lines) {
       if (rawLine.trim().startsWith("```")) {
         flushList();
+        flushTable();
         if (!inCode) {
           inCode = true;
           codeBuf = [];
@@ -147,8 +172,15 @@
       const trimmed = rawLine.trim();
       if (!trimmed) {
         flushList();
+        flushTable();
         continue;
       }
+      if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.split("|").length >= 3) {
+        flushList();
+        tableRows.push(trimmed);
+        continue;
+      }
+      flushTable();
       if (trimmed.startsWith("### ")) {
         flushList();
         const h3 = el("h3");
@@ -177,6 +209,7 @@
       }
     }
     flushList();
+    flushTable();
     if (inCode && codeBuf.length > 0) {
       container.appendChild(el("pre", "code-block", codeBuf.join("\n")));
     }
@@ -531,7 +564,8 @@
       placeholder.value = "";
       els.historySelect.appendChild(placeholder);
       for (const r of runs) {
-        const opt = el("option", "", `[${r.status}] ${r.user_prompt.slice(0, 22)}`);
+        const snippet = r.user_prompt.length > 14 ? `${r.user_prompt.slice(0, 14)}…` : r.user_prompt;
+        const opt = el("option", "", `[${r.status}] ${snippet}`);
         opt.value = r.id;
         if (selectedId && r.id === selectedId) opt.selected = true;
         els.historySelect.appendChild(opt);
