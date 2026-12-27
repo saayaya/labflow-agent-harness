@@ -1,5 +1,5 @@
 """
-事件溯源 ReAct 执行引擎 + 零丢包 RunEventBus + 真检查点暂停/续跑。
+持久化 ReAct 执行引擎 + RunEventBus 唤醒通知 + 真检查点暂停/续跑。
 - 每条事件先落 SQLite `run_events(seq AUTOINCREMENT)` 再广播至订阅队列；
 - 遇 DANGEROUS 工具触发 HITL 硬暂停，完整持久化 `messages_checkpoint_json`；
 - 人工审批/拒绝后从 SQLite 检查点无缝续跑（支持跨进程重启恢复）。
@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import secrets
 from collections import defaultdict
@@ -29,6 +30,7 @@ from labflow_agent.harness.guardrails import (
 )
 from labflow_agent.harness.llm_client import LLMClient, LLMError
 from labflow_agent.harness.models import (
+    AgentStatusBar,
     HitlApprovalRecord,
     LLMMessage,
     RunDetail,
@@ -41,7 +43,7 @@ from labflow_agent.tools.registry import ToolRegistry
 
 
 class RunEventBus:
-    """进程内实时 SSE 广播总线，配合 `run_events` 表实现零丢包、严格按 seq 去重。"""
+    """进程内实时 SSE 广播总线，只传递唤醒通知，消费方从事件表补齐数据。"""
 
     def __init__(self) -> None:
         self._subscribers: dict[str, set[asyncio.Queue[RunEventRecord]]] = defaultdict(set)
@@ -71,6 +73,14 @@ class RunEventBus:
                     pass
 
 
+def _next_nonce(messages: list[LLMMessage]) -> str:
+    """每步独立生成，并避免在同一份历史记录里碰撞。"""
+    while True:
+        nonce = secrets.token_hex(3)
+        if all(f"untrusted_data_{nonce}" not in msg.content for msg in messages):
+            return nonce
+
+
 def _serialize_messages(messages: list[LLMMessage]) -> str:
     return json.dumps([m.model_dump() for m in messages], ensure_ascii=False)
 
@@ -89,7 +99,7 @@ def _attach_status_bar(messages: list[LLMMessage], status_xml: str) -> list[LLMM
 
 
 class ReActHarnessEngine:
-    """严格多态 ReAct 编排器：零 `if demo` 分支，所有推理与工具调用统一经由硬护栏。"""
+    """多态 ReAct 编排器。所有推理与工具调用统一经由硬护栏。"""
 
     def __init__(
         self,
@@ -108,6 +118,8 @@ class ReActHarnessEngine:
         self._registry = registry
         self._context = context_builder
         self._llm = llm_client
+        # 仅保留运行/待审批所需的实例；键和值都不写入消息或事件。
+        self._pinned: dict[str, LLMClient] = {}
         self._hitl = hitl
         self._audit = audit
         self._bus = event_bus
@@ -115,6 +127,50 @@ class ReActHarnessEngine:
     def set_llm_client(self, llm_client: LLMClient) -> None:
         """热切换推理引擎实例（供控制台在线切换 Demo / OpenAI 兼容模型时调用）。"""
         self._llm = llm_client
+
+    def _profile(self, run_id: str) -> str:
+        # 重启时不可将旧的用户消息或工具结果发给另一服务商、模型或环境。
+        # 相同 URL 和模型也可能对应不同租户。随机运行 ID 使凭据标签不可跨运行复用。
+        profile = (
+            "run-profile-v1",
+            run_id,
+            self._settings.llm_mode, self._settings.llm_base_url, self._llm.model_name,
+            self._settings.labflow_mode, self._settings.labflow_base_url,
+            self._settings.labflow_email,
+        )
+        secret = self._settings.llm_api_key.get_secret_value().encode()
+        return hmac.digest(secret, json.dumps(profile).encode(), "sha256").hex()
+
+    def uses_client(self, client: LLMClient) -> bool:
+        return any(item is client for item in self._pinned.values())
+
+    async def release_if_finished(self, run_id: str) -> None:
+        async with self._db.connect() as conn, conn.execute(
+            "SELECT status FROM runs WHERE id=?;", (run_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or row["status"] in ("FAILED", "COMPLETED"):
+            self._pinned.pop(run_id, None)
+
+    async def check_resume_profile(self, run_id: str) -> None:
+        if run_id in self._pinned:
+            return
+        async with self._db.connect() as conn, conn.execute(
+            "SELECT llm_fingerprint,status FROM runs WHERE id=?;", (run_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or row["status"] != "WAITING_APPROVAL":
+            return
+        self._restore_profile(run_id, row["llm_fingerprint"])
+
+    def _restore_profile(self, run_id: str, fingerprint: str | None) -> None:
+        if run_id in self._pinned:
+            return
+        if not fingerprint or not hmac.compare_digest(fingerprint, self._profile(run_id)):
+            raise GuardrailError(
+                409, "RUN_PROFILE_CHANGED", "运行配置已改变，拒绝把历史上下文发送至新模型"
+            )
+        self._pinned[run_id] = self._llm
 
     async def emit_event(
         self,
@@ -174,33 +230,42 @@ class ReActHarnessEngine:
         nonce = secrets.token_hex(3)  # 6 位随机 hex 数据笼后缀
         now = datetime.now(BEIJING_TZ).isoformat()
 
-        async with self._db.write_tx() as conn:
-            await conn.execute(
-                """
-                INSERT INTO runs (
-                    id, session_id, user_prompt, status, llm_mode, labflow_mode,
-                    step_count, max_steps, consecutive_errors, untrusted_nonce,
-                    loaded_skills_json, messages_checkpoint_json, created_at, updated_at
-                ) VALUES (?, ?, ?, 'PENDING', ?, ?, 0, ?, 0, ?, '[]', '[]', ?, ?);
-                """,
-                (
-                    run_id,
-                    session_id.strip()[:64] or "default",
-                    clean_prompt,
-                    self._settings.llm_mode,
-                    self._settings.labflow_mode,
-                    self._settings.max_react_steps,
-                    nonce,
-                    now,
-                    now,
-                ),
-            )
+        mode = self._settings.llm_mode
+        fingerprint = self._profile(run_id)
+        self._pinned[run_id] = self._llm
+        try:
+            async with self._db.write_tx() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO runs (
+                        id, session_id, user_prompt, status, llm_mode,
+                        llm_fingerprint, labflow_mode,
+                        step_count, max_steps, consecutive_errors, untrusted_nonce,
+                        loaded_skills_json, messages_checkpoint_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, 'PENDING', ?, ?, ?, 0, ?, 0, ?, '[]', '[]', ?, ?);
+                    """,
+                    (
+                        run_id,
+                        session_id.strip()[:64] or "default",
+                        clean_prompt,
+                        mode,
+                        fingerprint,
+                        self._settings.labflow_mode,
+                        self._settings.max_react_steps,
+                        nonce,
+                        now,
+                        now,
+                    ),
+                )
+        except BaseException:
+            self._pinned.pop(run_id, None)
+            raise
         return RunSummary(
             id=run_id,
             session_id=session_id,
             user_prompt=clean_prompt,
             status="PENDING",
-            llm_mode=self._settings.llm_mode,
+            llm_mode=mode,
             labflow_mode=self._settings.labflow_mode,
             step_count=0,
             max_steps=self._settings.max_react_steps,
@@ -242,7 +307,7 @@ class ReActHarnessEngine:
         ]
 
     async def get_run_detail(self, run_id: str) -> RunDetail | None:
-        async with self._db.connect() as conn:
+        async with self._db.read_snapshot() as conn:
             async with conn.execute("SELECT * FROM runs WHERE id = ?;", (run_id,)) as cur:
                 row = await cur.fetchone()
             if row is None:
@@ -262,7 +327,7 @@ class ReActHarnessEngine:
             ) as cur_ev:
                 ev_row = await cur_ev.fetchone()
 
-        pending_apr = await self._hitl.get_pending_for_run(run_id)
+            pending_apr = await self._hitl.get_pending_for_run(run_id, conn=conn)
         steps = [
             RunStepRecord(
                 id=int(s["id"]),
@@ -331,9 +396,9 @@ class ReActHarnessEngine:
             "SELECT * FROM runs WHERE id = ?;", (run_id,)
         ) as cur:
             row = await cur.fetchone()
-        if row is None:
+        if row is None or row["status"] != "PENDING":
             return
-
+        self._restore_profile(run_id, row["llm_fingerprint"])
         nonce = str(row["untrusted_nonce"])
         system_prompt, ctx_metrics = self._context.build_system_prompt(nonce)
         messages = [
@@ -343,23 +408,25 @@ class ReActHarnessEngine:
 
         now = datetime.now(BEIJING_TZ).isoformat()
         async with self._db.write_tx() as conn:
-            await conn.execute(
+            started = await conn.execute(
                 """
                 UPDATE runs
                 SET status = 'RUNNING', messages_checkpoint_json = ?, updated_at = ?
-                WHERE id = ?;
+                WHERE id = ? AND status = 'PENDING';
                 """,
                 (_serialize_messages(messages), now, run_id),
             )
+            if started.rowcount != 1:
+                return
 
         await self.emit_event(
             run_id,
             "run_started",
             {
                 "run_id": run_id,
-                "llm_mode": self._settings.llm_mode,
-                "model": self._llm.model_name,
-                "labflow_mode": self._settings.labflow_mode,
+                "llm_mode": row["llm_mode"],
+                "model": self._pinned[run_id].model_name,
+                "labflow_mode": row["labflow_mode"],
                 "context_metrics": ctx_metrics,
                 "untrusted_nonce": nonce,
             },
@@ -386,7 +453,12 @@ class ReActHarnessEngine:
             "SELECT * FROM runs WHERE id = ?;", (run_id,)
         ) as cur:
             row = await cur.fetchone()
-        if row is None:
+        if row is None or row["status"] != "RUNNING" or not row["pending_tool_call_id"]:
+            return
+        try:
+            self._restore_profile(run_id, row["llm_fingerprint"])
+        except GuardrailError as exc:
+            await self.fail_run(run_id, exc.message, exc.code)
             return
 
         messages = _deserialize_messages(str(row["messages_checkpoint_json"]))
@@ -394,7 +466,7 @@ class ReActHarnessEngine:
         max_steps = int(row["max_steps"])
         consecutive_errors = int(row["consecutive_errors"])
         loaded_skills: list[str] = json.loads(str(row["loaded_skills_json"]))
-        nonce = str(row["untrusted_nonce"])
+        nonce = _next_nonce(messages)
         tool_call_id = str(row["pending_tool_call_id"] or f"call_resume_{secrets.token_hex(4)}")
         tool_name = str(row["pending_tool_name"] or "")
         tool_args: dict[str, Any] = json.loads(str(row["pending_tool_args_json"] or "{}"))
@@ -480,7 +552,9 @@ class ReActHarnessEngine:
             )
             raw_json = json.dumps(reject_payload, ensure_ascii=False)
 
-        compressed = compress_observation(raw_json, self._settings.observation_compress_chars)
+        compressed, injection_hits = await self._inspect_observation(
+            run_id, tool_name, step_count, raw_json
+        )
         wrapped = sanitize_and_wrap_untrusted(compressed, source=f"tool:{tool_name}", nonce=nonce)
 
         messages.append(
@@ -513,6 +587,7 @@ class ReActHarnessEngine:
                 "risk_level": "DANGEROUS",
                 "result_preview": compressed[:600],
                 "approved": approved,
+                "injection_detected": bool(injection_hits),
                 "status_bar": status_bar.model_dump(),
             },
         )
@@ -533,13 +608,18 @@ class ReActHarnessEngine:
                 (_serialize_messages(messages), consecutive_errors, now, run_id),
             )
 
-        # 若 HITL 恰好发生在最后一步，额外给予 1 次终结汇总机会让模型汇报审批回执
-        effective_max_steps = max(max_steps, step_count + 1)
+        # 最后一步的审批只展示服务端回执，不续赠模型调用或新的写操作。
+        if step_count >= max_steps:
+            receipt = f"审批处理已结束，工具回执（仅作数据展示）\n{compressed}"
+            await self._complete(
+                run_id, messages, step_count, consecutive_errors, loaded_skills, status_bar, receipt
+            )
+            return
         await self._drive_loop(
             run_id=run_id,
             messages=messages,
             step_count=step_count,
-            max_steps=effective_max_steps,
+            max_steps=max_steps,
             consecutive_errors=consecutive_errors,
             loaded_skills=loaded_skills,
             nonce=nonce,
@@ -557,6 +637,13 @@ class ReActHarnessEngine:
         nonce: str,
     ) -> None:
         tools_schema = self._registry.openai_tools_schema()
+        model = self._pinned[run_id]
+        # 审批重启也要继承风险，不能通过暂停绕过风险限制。
+        async with self._db.connect() as conn, conn.execute(
+            "SELECT 1 FROM run_events WHERE run_id=? AND event_type='security_alert' LIMIT 1",
+            (run_id,),
+        ) as cur:
+            restrict_writes = await cur.fetchone() is not None
 
         while True:
             if consecutive_errors >= self._settings.max_consecutive_errors:
@@ -576,6 +663,8 @@ class ReActHarnessEngine:
                 )
                 return
 
+            if step_count:
+                nonce = _next_nonce(messages)
             step_count += 1
             pending_todo = (
                 "根据最新工具观测汇总最终答复或推进下一步"
@@ -592,12 +681,13 @@ class ReActHarnessEngine:
             )
 
             try:
-                llm_res = await self._llm.chat(
+                llm_res = await model.chat(
                     _attach_status_bar(messages, status_bar.render_xml()),
                     tools_schema,
                 )
             except LLMError as exc:
                 consecutive_errors += 1
+                await self._persist_error(run_id, step_count, consecutive_errors)
                 await self._audit.log(
                     run_id=run_id,
                     tool_name="llm_chat",
@@ -619,66 +709,21 @@ class ReActHarnessEngine:
             # 无工具调用 -> 正常结束
             if not llm_res.tool_calls:
                 final_answer = llm_res.content.strip() or "（模型未返回正文内容）"
-                messages.append(LLMMessage(role="assistant", content=final_answer))
-                await self._record_step(
-                    run_id=run_id,
-                    step_index=step_count,
-                    role="assistant",
-                    thought=final_answer,
-                    status_bar_snapshot=status_bar.render_xml(),
-                )
-                now = datetime.now(BEIJING_TZ).isoformat()
-                comp_payload: dict[str, Any] = {
-                    "step": step_count,
-                    "final_answer": final_answer,
-                    "loaded_skills": loaded_skills,
-                    "status_bar": status_bar.model_dump(),
-                }
-                # 同一 BEGIN IMMEDIATE 事务内原子落库 COMPLETED 与 completed 事件，消除竞态丢帧
-                async with self._db.write_tx() as conn:
-                    await conn.execute(
-                        """
-                        UPDATE runs
-                        SET status = 'COMPLETED',
-                            step_count = ?,
-                            consecutive_errors = ?,
-                            loaded_skills_json = ?,
-                            messages_checkpoint_json = ?,
-                            final_answer = ?,
-                            updated_at = ?
-                        WHERE id = ?;
-                        """,
-                        (
-                            step_count,
-                            consecutive_errors,
-                            json.dumps(loaded_skills, ensure_ascii=False),
-                            _serialize_messages(messages),
-                            final_answer,
-                            now,
-                            run_id,
-                        ),
-                    )
-                    cur_ev = await conn.execute(
-                        """
-                        INSERT INTO run_events (run_id, event_type, payload_json, created_at)
-                        VALUES (?, 'completed', ?, ?);
-                        """,
-                        (run_id, json.dumps(comp_payload, ensure_ascii=False), now),
-                    )
-                    comp_seq = int(cur_ev.lastrowid or 0)
-                self._bus.publish(
-                    RunEventRecord(
-                        seq=comp_seq,
-                        run_id=run_id,
-                        event_type="completed",
-                        payload=comp_payload,
-                        created_at=now,
-                    )
+                await self._complete(
+                    run_id, messages, step_count, consecutive_errors, loaded_skills,
+                    status_bar, final_answer,
                 )
                 return
 
             # 单步工具执行（即使模型吐出多个，也只处理首个以保证强一致检查点）
             tc: ToolCall = llm_res.tool_calls[0]
+            # 模型不得注入宿主私有的确认令牌或资源绑定，也不得将其写进事件和检查点。
+            if {"confirm_token", "binding"}.intersection(tc.arguments):
+                await self._persist_error(run_id, step_count, consecutive_errors + 1)
+                await self.fail_run(
+                    run_id, "模型无权提交审批令牌或绑定参数", "PRIVILEGED_ARGUMENT"
+                )
+                return
             messages.append(
                 LLMMessage(role="assistant", content=llm_res.content, tool_calls=[tc])
             )
@@ -700,6 +745,7 @@ class ReActHarnessEngine:
             spec = self._registry.get_spec(tc.name)
             if spec is None:
                 consecutive_errors += 1
+                await self._persist_error(run_id, step_count, consecutive_errors)
                 err_msg = f"工具 `{tc.name}` 不在注册白名单内，已硬拦截。"
                 await self._audit.log(
                     run_id=run_id,
@@ -709,7 +755,13 @@ class ReActHarnessEngine:
                     detail={"step": step_count},
                 )
                 raw_err = json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False)
-                wrapped_err = sanitize_and_wrap_untrusted(raw_err, source="guardrail", nonce=nonce)
+                compressed, hits = await self._inspect_observation(
+                    run_id, tc.name, step_count, raw_err
+                )
+                restrict_writes |= bool(hits)
+                wrapped_err = sanitize_and_wrap_untrusted(
+                    compressed, source="guardrail", nonce=nonce
+                )
                 messages.append(
                     LLMMessage(role="tool", content=wrapped_err, tool_call_id=tc.id, name=tc.name)
                 )
@@ -722,16 +774,25 @@ class ReActHarnessEngine:
                     tool_name=tc.name,
                     tool_args=tc.arguments,
                     tool_result_raw=raw_err,
-                    tool_result_compressed=raw_err,
+                    tool_result_compressed=compressed,
                     status_bar_snapshot=status_bar.render_xml(),
                 )
                 continue
+
+            if restrict_writes and spec.risk_level == "WRITE":
+                await self._persist_error(run_id, step_count, consecutive_errors + 1)
+                await self.fail_run(
+                    run_id, "检测到不可信指令，本次运行禁止后续未审批写入",
+                    "UNTRUSTED_WRITE_BLOCKED"
+                )
+                return
 
             # 校验参数
             try:
                 self._registry.validate_args(tc.name, tc.arguments)
             except ValueError as exc:
                 consecutive_errors += 1
+                await self._persist_error(run_id, step_count, consecutive_errors)
                 raw_err = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
                 await self._audit.log(
                     run_id=run_id,
@@ -740,7 +801,13 @@ class ReActHarnessEngine:
                     action="INVALID_TOOL_ARGS",
                     detail={"step": step_count, "error": str(exc)},
                 )
-                wrapped_err = sanitize_and_wrap_untrusted(raw_err, source="guardrail", nonce=nonce)
+                compressed, hits = await self._inspect_observation(
+                    run_id, tc.name, step_count, raw_err
+                )
+                restrict_writes |= bool(hits)
+                wrapped_err = sanitize_and_wrap_untrusted(
+                    compressed, source="guardrail", nonce=nonce
+                )
                 messages.append(
                     LLMMessage(role="tool", content=wrapped_err, tool_call_id=tc.id, name=tc.name)
                 )
@@ -753,7 +820,7 @@ class ReActHarnessEngine:
                     tool_name=tc.name,
                     tool_args=tc.arguments,
                     tool_result_raw=raw_err,
-                    tool_result_compressed=raw_err,
+                    tool_result_compressed=compressed,
                     status_bar_snapshot=status_bar.render_xml(),
                 )
                 await self.emit_event(
@@ -773,15 +840,15 @@ class ReActHarnessEngine:
                     canonical_args, preview = await self._registry.build_dangerous_preview(
                         tc.name, tc.arguments
                     )
-                except LabFlowError as exc:
-                    canonical_args = {k: v for k, v in tc.arguments.items() if k != "confirm_token"}
-                    preview = {
-                        "task_id": tc.arguments.get("task_id"),
-                        "exists_in_visible_scope": False,
-                        "title": f"任务 #{tc.arguments.get('task_id')}（上游预查失败：{exc.code}）",
-                        "reason": str(tc.arguments.get("reason") or "").strip(),
-                        "warning": f"上游暂不可达（{exc.message}），此删除操作不可逆，请谨慎审批。",
-                    }
+                except (LabFlowError, ValueError):
+                    await self._persist_error(run_id, step_count, consecutive_errors + 1)
+                    await self.fail_run(
+                        run_id, "无法预览目标，已拒绝申请审批", "APPROVAL_TARGET_UNAVAILABLE"
+                    )
+                    return
+                if not canonical_args.get("binding") or not preview.get("exists_in_visible_scope"):
+                    await self.fail_run(run_id, "拒绝无目标版本的审批", "UNBOUND_APPROVAL")
+                    return
                 now_dt = datetime.now(BEIJING_TZ)
                 now_iso = now_dt.isoformat()
                 expires_iso = (
@@ -944,33 +1011,10 @@ class ReActHarnessEngine:
                 )
 
             # ---- 后置安全管道：间接提示注入扫描 -> 分层压缩 -> 随机 Nonce 数据笼 ----
-            injection_hits: list[str] = []
-            if tc.name != "load_skill":
-                injection_hits = detect_prompt_injection(raw_json)
-            if injection_hits:
-                await self._audit.log(
-                    run_id=run_id,
-                    tool_name=tc.name,
-                    risk_level="DANGEROUS",
-                    action="PROMPT_INJECTION_SUSPECTED",
-                    detail={"step": step_count, "patterns": injection_hits},
-                )
-                await self.emit_event(
-                    run_id,
-                    "security_alert",
-                    {
-                        "step": step_count,
-                        "tool_name": tc.name,
-                        "alert": "PROMPT_INJECTION_SUSPECTED",
-                        "patterns": injection_hits,
-                        "message": (
-                            "后置护栏在外部工具数据中检测到疑似间接提示注入载荷，"
-                            "已隔离并告警。"
-                        ),
-                    },
-                )
-
-            compressed = compress_observation(raw_json, self._settings.observation_compress_chars)
+            compressed, injection_hits = await self._inspect_observation(
+                run_id, tc.name, step_count, raw_json
+            )
+            restrict_writes |= bool(injection_hits)
             wrapped = sanitize_and_wrap_untrusted(
                 compressed,
                 source=f"tool:{tc.name}",
@@ -1033,6 +1077,108 @@ class ReActHarnessEngine:
                     ),
                 )
 
+    async def _persist_error(self, run_id: str, step: int, count: int) -> None:
+        async with self._db.write_tx() as conn:
+            await conn.execute(
+                "UPDATE runs SET step_count=?, consecutive_errors=?, updated_at=? "
+                "WHERE id=? AND status='RUNNING'",
+                (step, count, datetime.now(BEIJING_TZ).isoformat(), run_id),
+            )
+
+    async def _inspect_observation(
+        self, run_id: str, tool_name: str, step: int, raw_json: str
+    ) -> tuple[str, list[str]]:
+        """所有工具成功/失败回执共用同一流程，命中时模型与 SSE 只接收隔离通知。"""
+        hits = detect_prompt_injection(raw_json)
+        if hits:
+            await self._audit.log(
+                run_id=run_id, tool_name=tool_name, risk_level="DANGEROUS",
+                action="PROMPT_INJECTION_SUSPECTED", detail={"step": step, "patterns": hits},
+            )
+            await self.emit_event(
+                run_id, "security_alert",
+                {
+                    "step": step, "tool_name": tool_name, "alert": "PROMPT_INJECTION_SUSPECTED",
+                    "patterns": hits,
+                    "message": "检测到疑似间接提示注入，已隔离原文并限制后续写入。",
+                },
+            )
+            raw_json = json.dumps(
+                {"ok": False, "mode": self._settings.labflow_mode,
+                 "error": "内容疑似间接提示注入，已隔离", "injection_detected": True},
+                ensure_ascii=False,
+            )
+        return compress_observation(raw_json, self._settings.observation_compress_chars), hits
+
+    async def _complete(
+        self,
+        run_id: str,
+        messages: list[LLMMessage],
+        step_count: int,
+        consecutive_errors: int,
+        loaded_skills: list[str],
+        status_bar: AgentStatusBar,
+        final_answer: str,
+    ) -> None:
+        messages.append(LLMMessage(role="assistant", content=final_answer))
+        await self._record_step(
+            run_id=run_id,
+            step_index=step_count,
+            role="assistant",
+            thought=final_answer,
+            status_bar_snapshot=status_bar.render_xml(),
+        )
+        now = datetime.now(BEIJING_TZ).isoformat()
+        comp_payload: dict[str, Any] = {
+            "step": step_count,
+            "final_answer": final_answer,
+            "loaded_skills": loaded_skills,
+            "status_bar": status_bar.model_dump(),
+        }
+        # 同一 BEGIN IMMEDIATE 事务内原子落库 COMPLETED 与 completed 事件，消除竞态丢帧
+        async with self._db.write_tx() as conn:
+            updated = await conn.execute(
+                """
+                UPDATE runs
+                SET status = 'COMPLETED',
+                    step_count = ?,
+                    consecutive_errors = ?,
+                    loaded_skills_json = ?,
+                    messages_checkpoint_json = ?,
+                    final_answer = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'RUNNING';
+                """,
+                (
+                    step_count,
+                    consecutive_errors,
+                    json.dumps(loaded_skills, ensure_ascii=False),
+                    _serialize_messages(messages),
+                    final_answer,
+                    now,
+                    run_id,
+                ),
+            )
+            if updated.rowcount != 1:
+                return
+            cur_ev = await conn.execute(
+                """
+                INSERT INTO run_events (run_id, event_type, payload_json, created_at)
+                VALUES (?, 'completed', ?, ?);
+                """,
+                (run_id, json.dumps(comp_payload, ensure_ascii=False), now),
+            )
+            comp_seq = int(cur_ev.lastrowid or 0)
+        self._bus.publish(
+            RunEventRecord(
+                seq=comp_seq,
+                run_id=run_id,
+                event_type="completed",
+                payload=comp_payload,
+                created_at=now,
+            )
+        )
+
     async def _record_step(
         self,
         *,
@@ -1078,6 +1224,20 @@ class ReActHarnessEngine:
         fail_payload = {"error": error_msg, "code": audit_action}
         # 同一事务内原子落库 FAILED 状态、failed 事件与审计日志，避免 SSE 竞态漏帧
         async with self._db.write_tx() as conn:
+            updated = await conn.execute(
+                """
+                UPDATE runs SET status='FAILED', error_msg=?, updated_at=?
+                WHERE id=? AND status IN ('PENDING', 'RUNNING');
+                """,
+                (error_msg, now, run_id),
+            )
+            if updated.rowcount != 1:
+                return
+            await conn.execute(
+                "UPDATE hitl_approvals SET status='EXPIRED', decided_at=? "
+                "WHERE run_id=? AND status='APPROVED';",
+                (now, run_id),
+            )
             await conn.execute(
                 """
                 INSERT INTO audit_logs (
@@ -1085,14 +1245,6 @@ class ReActHarnessEngine:
                 ) VALUES (?, 'harness_loop', 'DANGEROUS', ?, ?, ?);
                 """,
                 (run_id, audit_action, json.dumps({"error": error_msg}, ensure_ascii=False), now),
-            )
-            await conn.execute(
-                """
-                UPDATE runs
-                SET status = 'FAILED', error_msg = ?, updated_at = ?
-                WHERE id = ?;
-                """,
-                (error_msg, now, run_id),
             )
             cur_ev = await conn.execute(
                 """

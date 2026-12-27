@@ -24,3 +24,7 @@ data/*.db-shm
 .DS_Store
 Thumbs.db
 .vscode/settings.json
+*.db.run.lock
+data/operator.key
+.env.*.tmp
+node_modules/

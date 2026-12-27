@@ -20,6 +20,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
+from pydantic import StrictInt
 
 from labflow_agent.clients.base import BEIJING_TZ, LabFlowClient, LabFlowError
 from labflow_agent.clients.live_labflow import LiveLabFlowClient
@@ -56,7 +57,11 @@ class _McpRuntime:
         self.wiki = WikiStore(settings.knowledge_dir, self.db)
         self.skills = SkillLoader(settings.skills_dir)
         self.registry = ToolRegistry(labflow=self.labflow, wiki=self.wiki, skills=self.skills)
-        self.hitl = HitlApprovalService(self.db, default_ttl_seconds=settings.hitl_ttl_seconds)
+        self.hitl = HitlApprovalService(
+            self.db,
+            default_ttl_seconds=settings.hitl_ttl_seconds,
+            preview_builder=self.registry.build_dangerous_preview,
+        )
         self.audit = AuditLogger(self.db)
         self._init_lock = asyncio.Lock()
         self._ready = False
@@ -191,7 +196,7 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
             open_world_hint=False,
         ),
     )
-    async def update_task_status(task_id: int, status: str) -> str:
+    async def update_task_status(task_id: StrictInt, status: str) -> str:
         await rt.ensure_ready()
         try:
             result = await rt.registry.execute(
@@ -214,8 +219,8 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
         title="永久删除任务（两阶段带外 HITL 护栏）",
         description=(
             "高危破坏性操作：首次调用（不带 confirm_token）仅生成待审批单与预览，"
-            "绝不执行删除且不返回令牌；须由人工带外运行 `labflow-agent approve <id>` "
-            "签发一次性 confirm_token 后，携带相同参数再次调用方可原子校验执行。"
+            "人类操作者可在可信终端运行 labflow-agent approve <id> 确认并执行。"
+            "仅可信宿主可以在模型上下文外注入一次性令牌，禁止向用户索要令牌。"
         ),
         annotations=ToolAnnotations(
             title="永久删除任务",
@@ -226,7 +231,7 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
         ),
     )
     async def delete_task(
-        task_id: int,
+        task_id: StrictInt,
         reason: str = "",
         confirm_token: str | None = None,
     ) -> str:
@@ -242,22 +247,15 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
         # Phase 1: 无 confirm_token -> 创建待审批单，绝不向模型暴露任何令牌
         if confirm_token is None or not confirm_token.strip():
             try:
-                preview = await rt.registry.build_delete_preview(task_id, clean_reason)
-            except LabFlowError as exc:
-                preview = {
-                    "task_id": task_id,
-                    "exists_in_visible_scope": False,
-                    "title": f"任务 #{task_id}（上游暂不可达：{exc.code}）",
-                    "reason": clean_reason,
-                    "warning": f"预查目标失败（{exc.message}），请在执行前确认任务状态。",
-                }
-            approval = await rt.hitl.create_pending_approval(
-                run_id=None,
-                source="mcp_stdio",
-                tool_name="delete_task",
-                args=canonical_args,
-                preview=preview,
-            )
+                approval = await rt.hitl.create_pending_approval(
+                    run_id=None,
+                    source="mcp_stdio",
+                    tool_name="delete_task",
+                    args=canonical_args,
+                    preview={},
+                )
+            except GuardrailError as exc:
+                return _dump_json({"ok": False, "code": exc.code, "error": exc.message})
             await rt.audit.log(
                 run_id=None,
                 tool_name="delete_task",
@@ -271,12 +269,11 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
                     "status": "APPROVAL_REQUIRED",
                     "approval_id": approval.id,
                     "expires_at": approval.expires_at,
-                    "preview": preview,
+                    "preview": approval.preview,
                     "instruction": (
                         f"高危操作已拦截：请由人工操作者在本地终端运行 "
                         f"`uv run labflow-agent approve {approval.id}` "
-                        f"或在 Web 控制台安全审计页签发一次性 confirm_token，"
-                        f"然后保持 task_id={task_id} 与 reason 不变再次调用。"
+                        "核对预览、确认后直接执行，不要将凭据输入聊天。"
                     ),
                 }
             )
@@ -299,7 +296,7 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
             return _dump_json({"ok": False, "code": exc.code, "error": exc.message})
 
         try:
-            result = await rt.registry.execute("delete_task", canonical_args)
+            result = await rt.registry.execute("delete_task", consumed.args)
             await rt.audit.log(
                 run_id=None,
                 tool_name="delete_task",
@@ -352,8 +349,7 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
         name="compile_wiki_page",
         title="编译互链 LLM Wiki 页面",
         description=(
-            "从 raw/ 与作业 1 文档正文编译结构化 Wiki 页面、"
-            "检测跨来源事实冲突并重建 index.md。"
+            "从 raw/ 与作业 1 文档正文编译结构化 Wiki 页面、检测跨来源事实冲突并重建 index.md。"
         ),
         annotations=ToolAnnotations(
             title="编译 Wiki 页面",
@@ -448,7 +444,7 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
     async def resource_overdue_tasks() -> str:
         await rt.ensure_ready()
         cutoff = (datetime.now(BEIJING_TZ) + timedelta(hours=48)).isoformat()
-        tasks = await rt.labflow.list_tasks(due_before=cutoff, limit=50)
+        tasks = await rt.labflow.list_tasks(due_before=cutoff, limit=None)
         return _dump_json(
             {
                 "mode": rt.labflow.mode,
@@ -463,11 +459,12 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
         "labflow://wiki/index",
         name="labflow_wiki_index",
         title="LLM Wiki 索引目录",
-        description="返回 knowledge_base/wiki/index.md 互链目录。",
+        description="按当前身份复查可见性，返回本地资料与已授权页面的动态互链目录。",
         mime_type="text/markdown",
     )
     async def resource_wiki_index() -> str:
         await rt.ensure_ready()
+        await rt.wiki.list_all_docs()
         return rt.wiki.read_index_markdown()
 
     # ---- 2 MCP Prompts ----
@@ -495,7 +492,7 @@ def build_mcp_server(settings: Settings | None = None) -> MCPServer:
             f"请围绕主题 `{topic}` 编译一篇结构化 LLM Wiki 页面：\n"
             "1. 先调用 `load_skill(skill_name='wiki-compiler')` 加载编译 Schema；\n"
             "2. 使用 `search_knowledge` 定位全部相关 `raw/` 笔记与作业 1 文档；\n"
-            "3. 调用 `compile_wiki_page` 写入 `knowledge_base/wiki/`，"
+            "3. 调用 `compile_wiki_page` 编译页面。纯本地输出 Markdown，上游材料仅入授权索引。"
             "若存在版本/端口等冲突须保留 CONFLICT 警告。"
         )
 

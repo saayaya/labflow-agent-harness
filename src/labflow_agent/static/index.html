@@ -21,6 +21,7 @@
         <span id="pill-llm" class="pill pill-neutral">LLM: 加载中…</span>
         <span id="pill-labflow" class="pill pill-neutral">LabFlow: 加载中…</span>
         <span id="pill-tokens" class="pill pill-indigo">Skills 节省: --</span>
+        <button type="button" id="session-btn" class="pill pill-btn is-hidden">登录控制台</button>
         <button id="open-api-settings-btn" type="button" class="pill pill-btn" aria-haspopup="dialog" aria-controls="llm-settings-dialog">
           <span aria-hidden="true">⚙</span> 配置 API
         </button>
@@ -34,7 +35,7 @@
         <div class="pane-header">
           <div>
             <h2 class="pane-title">任务编排与实时执行流</h2>
-            <p class="pane-hint">点击下方典型场景一键演示，或直接输入自然语言指令（全程 SSE 零丢包推送）</p>
+            <p class="pane-hint">点击下方典型场景一键演示，或直接输入自然语言指令（SSE 实时推送与断线回放）</p>
           </div>
           <div class="history-picker">
             <label for="run-history-select" class="sr-only">历史运行记录</label>
@@ -122,7 +123,7 @@
                 <strong id="telemetry-skills" class="metric-val" title="未加载（仅 L1）">无</strong>
               </div>
               <div class="metric-box">
-                <span class="metric-key">数据笼 Nonce</span>
+                <span class="metric-key">首轮 Nonce</span>
                 <strong id="telemetry-nonce" class="metric-val mono-text">--</strong>
               </div>
             </div>
@@ -137,7 +138,7 @@
         <section id="panel-skills" class="tab-panel is-hidden" role="tabpanel" aria-labelledby="tab-skills">
           <div id="skills-metrics-card" class="telemetry-card">
             <div class="telemetry-header">
-              <span class="telemetry-label">三层渐进式披露 Token 节省对照</span>
+              <span class="telemetry-label">Skills 片段估算 · UTF-8 字节数 ÷ 3 向上取整</span>
               <span id="skills-saved-badge" class="badge badge-read">计算中…</span>
             </div>
             <div class="progress-row">
@@ -165,6 +166,7 @@
               placeholder="FTS5 trigram + LIKE 混合检索（试试：安全 / 渲染策略 / MCP 版本）"
             >
             <button type="submit" class="btn btn-secondary">检索</button>
+            <button id="wiki-sync-btn" type="button" class="btn btn-secondary btn-sm">同步</button>
             <button id="wiki-reset-btn" type="button" class="btn btn-ghost">全部</button>
           </form>
           <div class="split-vertical scroll-area" tabindex="0" role="region" aria-label="LLM Wiki 目录与编译正文">
@@ -197,13 +199,13 @@
     </div>
   </div>
 
-  <!-- 网页内便捷 API 配置弹窗（原生 <dialog>，零 innerHTML，支持 DeepSeek / Qwen / Kimi / Ollama / Demo 一键切换） -->
+  <!-- 端点与模型配置 -->
   <dialog id="llm-settings-dialog" class="settings-dialog" aria-labelledby="settings-dialog-title">
     <form id="llm-settings-form" class="dialog-body" novalidate>
       <div class="dialog-header">
         <div>
           <h2 id="settings-dialog-title" class="dialog-title">模型与 API 快捷配置</h2>
-          <p class="pane-hint">一键切换离线 Demo 或真实 OpenAI 兼容模型，密钥仅内存热生效（可选写入本地 .env，绝不回显明文）</p>
+          <p class="pane-hint">一键切换离线 Demo 或真实 OpenAI 兼容模型，切换仅影响新任务。测试和保存均需操作者凭据。</p>
         </div>
         <button id="cfg-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="关闭配置弹窗">关闭</button>
       </div>
@@ -243,12 +245,12 @@
 
         <div id="cfg-clear-key-row" class="form-field form-field-full checkbox-row is-hidden">
           <input id="cfg-clear-key" type="checkbox">
-          <label for="cfg-clear-key">清除当前已保存的 API Key</label>
+          <label for="cfg-clear-key">清除密钥，无密钥测试或保存（优先于输入框）</label>
         </div>
 
         <div class="form-field form-field-full checkbox-row">
           <input id="cfg-persist-env" type="checkbox">
-          <label for="cfg-persist-env">同步保存到本地 <code>.env</code> 文件（已加入 <code>.gitignore</code>，重启服务后仍生效）</label>
+          <label for="cfg-persist-env">同步保存到本地 <code>.env</code> 文件（仅限本人设备，明文存放）</label>
         </div>
       </div>
 
@@ -264,6 +266,19 @@
     </form>
   </dialog>
 
+  <dialog id="access-dialog" class="settings-dialog" aria-labelledby="access-title" aria-describedby="access-help">
+    <form method="dialog" class="dialog-body" id="access-form">
+      <h2 id="access-title" class="dialog-title">验证凭据</h2>
+      <p id="access-help" class="pane-hint"></p>
+      <label class="field-label" id="access-label" for="access-secret">服务密钥</label>
+      <input id="access-secret" class="text-input" type="password" maxlength="256" required autocomplete="off" autofocus>
+      <p id="access-error" class="cfg-feedback cfg-feedback-err is-hidden" role="alert"></p>
+      <div class="dialog-footer">
+        <button type="button" id="access-cancel" class="btn btn-ghost">取消</button>
+        <button type="submit" class="btn btn-primary">确认</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/static/app.js" defer></script>
 </body>
 </html>

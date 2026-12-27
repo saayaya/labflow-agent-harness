@@ -27,6 +27,12 @@ def isolated_workspace(tmp_path: Path) -> Path:
 @pytest.fixture()
 def test_settings(isolated_workspace: Path) -> Settings:
     return Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        harness_api_key="",
+        harness_operator_key="",
+        allowed_origins="",
+        llm_api_key="",
+        llm_base_url="https://api.deepseek.com/v1",
         workspace_dir=isolated_workspace,
         db_path=isolated_workspace / "data" / "test_harness.db",
         llm_mode="demo",

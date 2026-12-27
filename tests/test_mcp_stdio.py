@@ -11,8 +11,8 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from labflow_agent.db import HarnessDatabase
-from labflow_agent.harness.guardrails import HitlApprovalService
+from labflow_agent.config import Settings
+from labflow_agent.harness.manager import RunManager
 
 
 @pytest.mark.asyncio
@@ -31,9 +31,10 @@ async def test_mcp_stdio_protocol_and_out_of_band_hitl(isolated_workspace: Path)
         env=env,
     )
 
-    async with stdio_client(params) as (read_stream, write_stream), ClientSession(
-        read_stream, write_stream
-    ) as session:
+    async with (
+        stdio_client(params) as (read_stream, write_stream),
+        ClientSession(read_stream, write_stream) as session,
+    ):
         init_res = await session.initialize()
         assert init_res.server_info.name == "LabFlow Agent MCP"
 
@@ -49,7 +50,7 @@ async def test_mcp_stdio_protocol_and_out_of_band_hitl(isolated_workspace: Path)
             "compile_wiki_page",
             "load_skill",
         }
-        assert expected_tools.issubset(tool_map.keys())
+        assert expected_tools == set(tool_map)
         delete_meta = tool_map["delete_task"]
         assert delete_meta.annotations is not None
         assert delete_meta.annotations.destructive_hint is True
@@ -72,11 +73,48 @@ async def test_mcp_stdio_protocol_and_out_of_band_hitl(isolated_workspace: Path)
         prompt_names = {p.name for p in prompts_res.prompts}
         assert {"weekly_standup_prompt", "wiki_compile_prompt"}.issubset(prompt_names)
 
+        assert len(uris) == 3 and len(prompt_names) == 2
+        for name in prompt_names:
+            assert (await session.get_prompt(name, arguments={})).messages
+        directory = await session.read_resource("labflow://teams")
+        assert json.loads(directory.contents[0].text)["teams"]
+        index = await session.read_resource("labflow://wiki/index")
+        assert "mcp-2x-migration-note" in index.contents[0].text
+
+        async def invoke(name, args):
+            result = await session.call_tool(name, args)
+            assert not result.is_error
+            return json.loads(result.content[0].text)
+
+        assert (await invoke("list_tasks", {"limit": 1}))["total"] >= 3
+        assert (await invoke("load_skill", {"skill_name": "weekly-standup"}))["level"] == "L2"
+        created = await invoke("create_task", {"title": "中文工具回执验证"})
+        assert created["created"]
+        updated = await invoke(
+            "update_task_status", {"task_id": created["task"]["id"], "status": "DONE"}
+        )
+        assert updated["task"]["status"] == "DONE"
+        page = await invoke(
+            "compile_wiki_page",
+            {
+                "topic_slug": "stdio-roundtrip",
+                "title": "中文版本冲突测试",
+                "source_doc_slugs": ["mcp-2x-migration-note", "legacy-mcp-note"],
+            },
+        )
+        assert page["topic_slug"] == "stdio-roundtrip" and page["conflicts"]
+
         # 4) 验证中文 UTF-8 载荷检索工具
         search_res = await session.call_tool("search_knowledge", {"query": "渲染策略", "top_k": 3})
         search_payload = json.loads(search_res.content[0].text)  # type: ignore[union-attr]
         assert search_payload["count"] >= 1
         assert search_payload["hits"][0]["slug"] == "nextjs-rendering-strategies"
+
+        # 目标不可见时不发放审批单。
+        hidden = await session.call_tool("delete_task", {"task_id": 1})
+        unavailable = json.loads(hidden.content[0].text)  # type: ignore[union-attr]
+        assert unavailable["code"] == "APPROVAL_TARGET_UNAVAILABLE"
+        assert "approval_id" not in unavailable
 
         # 5) 验证高危 delete_task 两阶段带外 HITL：
         #    Phase 1 绝不回显 confirm_token，只返回 approval_id 与预览
@@ -93,9 +131,19 @@ async def test_mcp_stdio_protocol_and_out_of_band_hitl(isolated_workspace: Path)
         approval_id = p1_payload["approval_id"]
 
         #    模拟人类操作者带外运行 `labflow-agent approve <approval_id>` 签发一次性令牌
-        db = HarnessDatabase(db_path)
-        hitl = HitlApprovalService(db)
-        _rec, token = await hitl.issue_mcp_confirm_token(approval_id)
+        operator = RunManager(
+            Settings(
+                _env_file=None,
+                workspace_dir=isolated_workspace,
+                db_path=db_path,
+                labflow_mode="sandbox",
+                llm_mode="demo",
+            )
+        )
+        try:
+            _rec, token = await operator.hitl.issue_mcp_confirm_token(approval_id)
+        finally:
+            await operator.shutdown()
         assert token.startswith("lfa_")
 
         #    验证篡改目标 task_id（用 #7 的令牌去删 #6）被 ARGS_HASH_MISMATCH 硬拦截

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Literal
+
+import aiosqlite
 
 from labflow_agent.clients.base import (
     BEIJING_TZ,
@@ -16,6 +20,7 @@ from labflow_agent.clients.base import (
     TaskStatus,
     TeamItem,
     normalize_iso_datetime,
+    web_text,
 )
 from labflow_agent.db import HarnessDatabase
 
@@ -57,6 +62,10 @@ class SandboxLabFlowClient:
     def __init__(self, db: HarnessDatabase) -> None:
         self._db = db
         self._seeded = False
+
+    def authority(self) -> str:
+        identity = f"sandbox|{self._db.db_path.resolve()}|{AGENT_USER_ID}"
+        return hashlib.sha256(identity.encode()).hexdigest()
 
     async def ensure_seeded(self) -> None:
         if self._seeded:
@@ -193,7 +202,7 @@ class SandboxLabFlowClient:
                     (
                         1,
                         "nextjs-rendering-strategies",
-                        "Next.js 16 四种渲染策略与水合（Hydration）实战笔记",
+                        "Next.js 16 三种渲染策略与水合（Hydration）实战笔记",
                         (
                             "## 渲染策略对照\n\n"
                             "- Node 版本: 22.9.0\n"
@@ -218,7 +227,7 @@ class SandboxLabFlowClient:
                             "## 核心要点\n\n"
                             "- Prisma 版本: 6.19.3\n"
                             "- 服务端口: 3000\n\n"
-                            "所有核心外键配置 `onDelete: Restrict`，并在连接初始化时下发 "
+                            "五处外键使用 Restrict，任务负责人使用 SetNull。连接时下发 "
                             "`PRAGMA journal_mode = WAL;` 与 `PRAGMA busy_timeout = 5000;`。"
                         ),
                         "Prisma,SQLite,安全",
@@ -240,7 +249,7 @@ class SandboxLabFlowClient:
                             "作业 2 Agent 使用最小权限账号 `agent@shu.edu.cn` 调用 "
                             "`POST /api/v1/auth/login`（传 `includeToken: true`）获取 Bearer JWT；"
                             "删除接口 `DELETE /api/v1/tasks/[id]` 仅允许创建者或管理员执行"
-                            "并返回审计回执。"
+                            "。Agent 传 X-Expected-Updated-At 校验版本，成功后返回删除回执。"
                         ),
                         "MCP,API,Agent,安全",
                         1,
@@ -283,6 +292,7 @@ class SandboxLabFlowClient:
         }
 
     async def list_teams(self, q: str | None = None) -> list[TeamItem]:
+        q = web_text(q or "", "q")
         await self.ensure_seeded()
         sql = """
             SELECT
@@ -293,8 +303,8 @@ class SandboxLabFlowClient:
             FROM sandbox_teams t
         """
         params: list[object] = []
-        if q and q.strip():
-            like = f"%{_escape_like(q.strip())}%"
+        if q:
+            like = f"%{_escape_like(q)}%"
             sql += (
                 " WHERE t.code LIKE ? ESCAPE '\\'"
                 " OR t.name LIKE ? ESCAPE '\\'"
@@ -327,10 +337,11 @@ class SandboxLabFlowClient:
         overdue: bool = False,
         due_before: str | None = None,
         q: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[TaskItem]:
+        q = web_text(q or "", "q")
         await self.ensure_seeded()
-        like_q = f"%{_escape_like(q.strip())}%" if q and q.strip() else None
+        like_q = f"%{_escape_like(q)}%" if q else None
         exclude_done = 1 if (overdue or due_before is not None) else 0
         sql = """
             SELECT st.*, t.code AS team_code
@@ -346,8 +357,8 @@ class SandboxLabFlowClient:
                   OR st.description LIKE ? ESCAPE '\\'
               )
             ORDER BY CASE WHEN st.due_date IS NULL THEN 1 ELSE 0 END ASC,
-                     st.due_date ASC,
-                     st.updated_at DESC;
+                     julianday(st.due_date) ASC,
+                     st.updated_at DESC, st.id ASC;
         """
         params: list[object] = [
             AGENT_TEAM_ID,
@@ -372,7 +383,7 @@ class SandboxLabFlowClient:
                 normalize_iso_datetime(due_before).replace("Z", "+00:00")
             )
 
-        max_rows = max(1, min(limit, 100))
+        max_rows = max(1, limit) if limit is not None else None
         items: list[TaskItem] = []
         for r in rows:
             due_val = str(r["due_date"]) if r["due_date"] is not None else None
@@ -390,36 +401,48 @@ class SandboxLabFlowClient:
                 if due_dt > due_before_dt:
                     continue
 
-            items.append(
-                TaskItem(
-                    id=int(r["id"]),
-                    title=str(r["title"]),
-                    description=str(r["description"]),
-                    status=st_status,  # type: ignore[arg-type]
-                    priority=str(r["priority"]),  # type: ignore[arg-type]
-                    due_date=due_val,
-                    team_id=int(r["team_id"]),
-                    team_code=str(r["team_code"]),
-                    creator_id=int(r["creator_id"]),
-                    creator_name=str(r["creator_name"]),
-                    assignee_id=int(r["assignee_id"]) if r["assignee_id"] is not None else None,
-                    assignee_name=(
-                        str(r["assignee_name"]) if r["assignee_name"] is not None else None
-                    ),
-                    updated_at=str(r["updated_at"]),
-                    is_overdue=item_overdue if due_val else False,
-                )
-            )
-            if len(items) >= max_rows:
+            items.append(self._task(r))
+            if max_rows is not None and len(items) >= max_rows:
                 break
         return items
 
+    @staticmethod
+    def _task(r: sqlite3.Row) -> TaskItem:
+        due_val = str(r["due_date"]) if r["due_date"] is not None else None
+        st_status = str(r["status"])
+        return TaskItem(
+            id=int(r["id"]),
+            title=str(r["title"]),
+            description=str(r["description"]),
+            status=st_status,  # type: ignore[arg-type]
+            priority=str(r["priority"]),  # type: ignore[arg-type]
+            due_date=due_val,
+            team_id=int(r["team_id"]),
+            team_code=str(r["team_code"]),
+            creator_id=int(r["creator_id"]),
+            creator_name=str(r["creator_name"]),
+            assignee_id=int(r["assignee_id"]) if r["assignee_id"] is not None else None,
+            assignee_name=(str(r["assignee_name"]) if r["assignee_name"] is not None else None),
+            updated_at=str(r["updated_at"]),
+            is_overdue=_is_overdue(due_val, st_status),
+        )
+
+    async def _read_task(self, conn: aiosqlite.Connection, task_id: int) -> TaskItem | None:
+        async with conn.execute(
+            """
+            SELECT st.*, t.code AS team_code
+            FROM sandbox_tasks st JOIN sandbox_teams t ON t.id = st.team_id
+            WHERE st.id = ? AND (st.team_id = ? OR st.creator_id = ? OR st.assignee_id = ?)
+            """,
+            (task_id, AGENT_TEAM_ID, AGENT_USER_ID, AGENT_USER_ID),
+        ) as cur:
+            row = await cur.fetchone()
+        return self._task(row) if row else None
+
     async def get_task(self, task_id: int) -> TaskItem | None:
-        tasks = await self.list_tasks(limit=100)
-        for t in tasks:
-            if t.id == task_id:
-                return t
-        return None
+        await self.ensure_seeded()
+        async with self._db.connect() as conn:
+            return await self._read_task(conn, task_id)
 
     async def create_task(
         self,
@@ -429,6 +452,8 @@ class SandboxLabFlowClient:
         priority: TaskPriority = "MEDIUM",
         due_date: str | None = None,
     ) -> TaskItem:
+        title = web_text(title, "title")
+        description = web_text(description, "description")
         await self.ensure_seeded()
         normalized_due = normalize_iso_datetime(due_date) if due_date else None
         now = _now_iso(0)
@@ -442,23 +467,23 @@ class SandboxLabFlowClient:
                 ) VALUES (?, ?, 'TODO', ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
-                    title.strip(),
-                    description.strip(),
+                    title,
+                    description,
                     priority,
                     normalized_due,
                     AGENT_TEAM_ID,
                     AGENT_USER_ID,
                     AGENT_NAME,
-                    AGENT_USER_ID,
-                    AGENT_NAME,
+                    None,
+                    None,
                     now,
                     now,
                 ),
             )
             new_id = int(cur.lastrowid or 0)
-        created = await self.get_task(new_id)
-        if created is None:
-            raise LabFlowError(500, "INTERNAL_ERROR", "沙盒任务创建后回查失败")
+            created = await self._read_task(conn, new_id)
+            if created is None:
+                raise LabFlowError(500, "INTERNAL_ERROR", "沙盒任务创建后回查失败")
         return created
 
     async def update_task_status(
@@ -468,9 +493,14 @@ class SandboxLabFlowClient:
         status: TaskStatus,
     ) -> tuple[TaskItem | None, TaskItem]:
         await self.ensure_seeded()
-        before = await self.get_task(task_id)
-        now = _now_iso(0)
         async with self._db.write_tx() as conn:
+            before = await self._read_task(conn, task_id)
+            now = _now_iso(0)
+            if before:
+                previous = datetime.fromisoformat(normalize_iso_datetime(before.updated_at))
+                now = max(
+                    datetime.now(BEIJING_TZ), previous + timedelta(microseconds=1)
+                ).isoformat()
             async with conn.execute(
                 "SELECT id, creator_id, assignee_id FROM sandbox_tasks WHERE id = ?;",
                 (task_id,),
@@ -479,23 +509,23 @@ class SandboxLabFlowClient:
             if row is None:
                 raise LabFlowError(404, "NOT_FOUND", f"任务 #{task_id} 不存在")
             if int(row["creator_id"]) != AGENT_USER_ID and row["assignee_id"] != AGENT_USER_ID:
-                raise LabFlowError(
-                    403, "FORBIDDEN", "仅任务创建者、被指派人或管理员可更新此任务"
-                )
+                raise LabFlowError(403, "FORBIDDEN", "仅任务创建者、被指派人或管理员可更新此任务")
             await conn.execute(
                 "UPDATE sandbox_tasks SET status = ?, updated_at = ? WHERE id = ?;",
                 (status, now, task_id),
             )
-        after = await self.get_task(task_id)
-        if after is None:
-            raise LabFlowError(500, "INTERNAL_ERROR", "更新后回查任务失败")
+            after = await self._read_task(conn, task_id)
+            if after is None:
+                raise LabFlowError(500, "INTERNAL_ERROR", "更新后回查任务失败")
         return before, after
 
-    async def delete_task(self, task_id: int) -> DeleteReceipt:
+    async def delete_task(
+        self, task_id: int, *, expected_updated_at: str | None = None
+    ) -> DeleteReceipt:
         await self.ensure_seeded()
         async with self._db.write_tx() as conn:
             async with conn.execute(
-                "SELECT id, title, creator_id FROM sandbox_tasks WHERE id = ?;",
+                "SELECT id, title, creator_id, updated_at FROM sandbox_tasks WHERE id = ?;",
                 (task_id,),
             ) as cur:
                 row = await cur.fetchone()
@@ -508,6 +538,8 @@ class SandboxLabFlowClient:
                     "FORBIDDEN",
                     "仅任务创建者或系统管理员（ADMIN）可删除该任务（最小权限校验已生效）",
                 )
+            if expected_updated_at is not None and row["updated_at"] != expected_updated_at:
+                raise LabFlowError(409, "CONFLICT", "任务自预览后已变更，请重新审批")
             title = str(row["title"])
             await conn.execute("DELETE FROM sandbox_tasks WHERE id = ?;", (task_id,))
         return DeleteReceipt(deleted=True, id=task_id, title=title)
@@ -517,11 +549,13 @@ class SandboxLabFlowClient:
         *,
         q: str | None = None,
         tag: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[DocSummaryItem]:
+        tag = web_text(tag or "", "tag")
+        q = web_text(q or "", "q")
         await self.ensure_seeded()
-        like_q = f"%{_escape_like(q.strip())}%" if q and q.strip() else None
-        like_tag = f"%,{_escape_like(tag.strip())},%" if tag and tag.strip() else None
+        like_q = f"%{_escape_like(q)}%" if q else None
+        like_tag = f"%,{_escape_like(tag)},%" if tag else None
         sql = """
             SELECT sd.*, t.code AS team_code
             FROM sandbox_docs sd
@@ -533,7 +567,7 @@ class SandboxLabFlowClient:
                   OR sd.content_md LIKE ? ESCAPE '\\'
               )
               AND (? IS NULL OR (',' || sd.tags_csv || ',') LIKE ? ESCAPE '\\')
-            ORDER BY sd.updated_at DESC
+            ORDER BY sd.updated_at DESC, sd.id ASC
             LIMIT ?;
         """
         params: list[object] = [
@@ -543,7 +577,7 @@ class SandboxLabFlowClient:
             like_q,
             like_tag,
             like_tag,
-            max(1, min(limit, 100)),
+            max(1, limit) if limit is not None else -1,
         ]
 
         async with self._db.connect() as conn, conn.execute(sql, params) as cur:
@@ -567,15 +601,18 @@ class SandboxLabFlowClient:
 
     async def get_doc(self, slug: str) -> DocDetailItem:
         await self.ensure_seeded()
-        async with self._db.connect() as conn, conn.execute(
-            """
+        async with (
+            self._db.connect() as conn,
+            conn.execute(
+                """
             SELECT sd.*, t.code AS team_code
             FROM sandbox_docs sd
             JOIN sandbox_teams t ON t.id = sd.team_id
             WHERE sd.slug = ?;
             """,
-            (slug,),
-        ) as cur:
+                (slug,),
+            ) as cur,
+        ):
             row = await cur.fetchone()
         if row is None:
             raise LabFlowError(404, "NOT_FOUND", f"文档 {slug} 不存在")

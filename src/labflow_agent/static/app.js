@@ -90,6 +90,77 @@
     }
   }
 
+  // 仅在普通服务登录时换取短时 HttpOnly Cookie。操作者凭据按次输入，不落盘。
+  const access = document.getElementById("access-dialog");
+  const accessForm = document.getElementById("access-form");
+  const accessInput = document.getElementById("access-secret");
+  const accessError = document.getElementById("access-error");
+  const sessionButton = document.getElementById("session-btn");
+  let loginPending = null;
+  let signedIn = false;
+  document.getElementById("access-cancel").addEventListener("click", () => access.close());
+
+  function askForKey(operator) {
+    if (access.open) throw new Error("请先完成当前验证");
+    document.getElementById("access-title").textContent = operator ? "人工确认" : "登录控制台";
+    document.getElementById("access-label").textContent = operator ? "操作者凭据" : "服务密钥";
+    document.getElementById("access-help").textContent = operator
+      ? "输入 HARNESS_OPERATOR_KEY。未配置时，请查看服务端 data/operator.key。仅用于本次操作。"
+      : "输入 HARNESS_API_KEY，建立 30 分钟同源会话。请勿填写大模型 API Key。";
+    accessError.classList.add("is-hidden");
+    accessInput.value = "";
+    return new Promise((resolve, reject) => {
+      let submitted = false;
+      accessForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const secret = accessInput.value;
+        accessInput.value = "";
+        if (submitted) return;
+        submitted = true;
+        try {
+          if (!operator) {
+            const res = await fetch("/api/v1/session", {
+              method: "POST", headers: { "X-API-Key": secret },
+            });
+            if (!res.ok) throw new Error("登录失败，请检查服务密钥。");
+            signedIn = true;
+            sessionButton.textContent = "退出登录";
+          }
+          access.close();
+          resolve(operator ? secret : null);
+        } catch (error) {
+          submitted = false;
+          accessError.textContent = error.message;
+          accessError.classList.remove("is-hidden");
+          accessInput.focus();
+        }
+      };
+      access.addEventListener("close", () => {
+        accessInput.value = "";
+        accessForm.onsubmit = null;
+        if (!submitted) reject(new Error("已取消验证"));
+      }, { once: true });
+      access.showModal();
+    });
+  }
+
+  async function login() {
+    signedIn = false;
+    sessionButton.classList.remove("is-hidden");
+    sessionButton.textContent = "登录控制台";
+    if (!loginPending) loginPending = askForKey(false).finally(() => { loginPending = null; });
+    return loginPending;
+  }
+
+  sessionButton.addEventListener("click", async () => {
+    if (signedIn) {
+      await fetch("/api/v1/session", { method: "DELETE" });
+      location.reload();
+      return;
+    }
+    try { await login(); loadPanels(); } catch { /* 用户取消 */ }
+  });
+
   async function apiFetch(url, options = {}) {
     const opts = {
       method: options.method || "GET",
@@ -99,7 +170,24 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
     }
-    const res = await fetch(url, opts);
+    if (opts.method === "POST" &&
+        (url === "/api/v1/wiki/sync" || /^\/api\/v1\/llm-config/.test(url) || /\/(approve|reject|issue-token)$/.test(url))) {
+      opts.headers["X-Operator-Key"] = await askForKey(true);
+    }
+    async function send() {
+      let response = await fetch(url, opts);
+      if (response.status === 401) {
+        await login();
+        response = await fetch(url, opts);
+      }
+      return response;
+    }
+    let res = await send();
+    if (res.status === 403 && !opts.headers["X-Operator-Key"] &&
+        (await res.clone().json().catch(() => null))?.error?.code === "OPERATOR_REQUIRED") {
+      opts.headers["X-Operator-Key"] = await askForKey(true);
+      res = await send();
+    }
     const data = await res.json().catch(() => ({ ok: false, error: { message: "响应解析失败" } }));
     if (!res.ok || data.ok === false) {
       const msg = (data && data.error && data.error.message) || `HTTP ${res.status}`;
@@ -434,6 +522,8 @@
       ["目标任务", `#${preview.task_id ?? approval.args?.task_id ?? "-"} ${preview.title || ""}`],
       ["课题组 / 创建人", `${preview.team_code || "-"} / ${preview.creator_name || "-"}`],
       ["申请原因", preview.reason || approval.args?.reason || "未提供"],
+      ["数据源与身份指纹", [preview.mode, preview.binding?.scope?.slice(0, 12)].join(" · ")],
+      ["目标版本", preview.binding?.updated_at || "未确认"],
       ["风险说明", preview.warning || "不可逆删除操作，必须由人类确认。"],
       ["过期时间", String(approval.expires_at || "").slice(0, 19)],
     ];
@@ -784,13 +874,18 @@
   async function refreshHealth() {
     try {
       const h = await apiFetch("/api/v1/health");
+      if (h.session_required && h.session_active) {
+        signedIn = true;
+        sessionButton.classList.remove("is-hidden");
+        sessionButton.textContent = "退出登录";
+      }
       els.pillLlm.textContent = `LLM: ${h.llm_mode} (${h.llm_model})`;
       els.pillLlm.className = "pill pill-ok";
       const reachable = Boolean(h.labflow_upstream && h.labflow_upstream.reachable);
       els.pillLabflow.textContent = `LabFlow: ${h.labflow_mode} · ${reachable ? "已连通" : "未连接"}`;
       els.pillLabflow.className = reachable ? "pill pill-ok" : "pill pill-warn";
       const saved = h.skills_tokens ? h.skills_tokens.saved : 0;
-      els.pillTokens.textContent = `Skills L1 节省 ${saved} Tokens`;
+      els.pillTokens.textContent = `Skills 估算节省 ${saved} Tokens`;
     } catch {
       els.pillLlm.textContent = "健康检查失败";
     }
@@ -828,9 +923,9 @@
     try {
       const data = await apiFetch("/api/v1/skills");
       const m = data.metrics || { l1_tokens: 0, full_tokens: 1, saved_tokens: 0, saved_percent: 0 };
-      els.skillsSavedBadge.textContent = `节省 ${m.saved_percent}% (${m.saved_tokens} Tokens)`;
+      els.skillsSavedBadge.textContent = `估算节省 ${m.saved_percent}% (${m.saved_tokens} Tokens)`;
       els.skillsTokenCaption.textContent =
-        `L1 常驻目录仅消耗 ${m.l1_tokens} Tokens（若全量灌入 L2+L3 需 ${m.full_tokens} Tokens）`;
+        `L1 目录约 ${m.l1_tokens} Tokens（完整技能文本约 ${m.full_tokens} Tokens）`;
       els.skillsTokenProgress.max = Math.max(1, m.full_tokens);
       els.skillsTokenProgress.value = m.l1_tokens;
 
@@ -839,7 +934,7 @@
         const card = el("div", "item-card");
         const top = el("div", "item-card-top");
         top.appendChild(el("h3", "item-title", `${skill.name} · ${skill.title}`));
-        top.appendChild(el("span", "badge badge-read", `L1 ${skill.l1_tokens} / 全量 ${skill.total_tokens} tok`));
+        top.appendChild(el("span", "badge badge-read", `估算 L1 ${skill.l1_tokens} / 全量 ${skill.total_tokens} tok`));
         card.appendChild(top);
         card.appendChild(el("p", "item-desc", skill.when_to_use));
 
@@ -875,7 +970,7 @@
       header.appendChild(
         el("span", "telemetry-label", `${loaded.name} · ${loaded.level}${loaded.reference_file ? " / " + loaded.reference_file : ""}`)
       );
-      header.appendChild(el("span", "badge badge-write", `${loaded.tokens} Tokens`));
+      header.appendChild(el("span", "badge badge-write", `约 ${loaded.tokens} Tokens`));
       els.skillPreview.appendChild(header);
       els.skillPreview.appendChild(renderSafeMarkdown(loaded.content));
       els.skillPreview.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -955,6 +1050,8 @@
         const card = el("div", "hitl-card");
         card.appendChild(el("h3", "hitl-title", `外部 MCP 待审批单：${apr.id}`));
         card.appendChild(el("p", "item-desc", `${apr.tool_name} · ${JSON.stringify(apr.args)}`));
+        card.appendChild(el("pre", "code-block", JSON.stringify(apr.preview, null, 2)));
+        card.appendChild(el("p", "item-desc", "推荐由受信终端执行 approve。仅在宿主支持模型外注入时签发，切勿将令牌发给模型。"));
         const issueBtn = el("button", "btn btn-approve btn-sm", "签发一次性 confirm_token");
         issueBtn.type = "button";
         const errSlot = el("p", "alert-desc is-hidden");
@@ -967,7 +1064,9 @@
             const res = await apiFetch(`/api/v1/approvals/${encodeURIComponent(apr.id)}/issue-token`, {
               method: "POST",
             });
-            card.appendChild(el("pre", "code-block", `confirm_token: ${res.confirm_token}`));
+            const output = el("pre", "code-block", res.confirm_token);
+            card.appendChild(output);
+            window.setTimeout(() => { output.textContent = "令牌已隐藏"; }, 30000);
           } catch (err) {
             issueBtn.disabled = false;
             errSlot.textContent = `签发失败：${err.message}`;
@@ -1103,6 +1202,21 @@
     }
   });
 
+  document.getElementById("wiki-sync-btn").addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      const stats = await apiFetch("/api/v1/wiki/sync", { method: "POST" });
+      els.wikiSearchInput.value = "";
+      await refreshWiki();
+      els.wikiDetail.textContent = "已索引 " + stats.indexed + " 份可读取的材料。";
+    } catch (error) {
+      els.wikiDetail.textContent = "同步失败：" + error.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   els.wikiResetBtn.addEventListener("click", () => {
     els.wikiSearchInput.value = "";
     refreshWiki();
@@ -1139,8 +1253,8 @@
     const isDemo = els.cfgMode.value === "demo";
     els.cfgBaseUrl.disabled = isDemo;
     els.cfgModel.disabled = isDemo;
-    els.cfgApiKey.disabled = isDemo;
-    els.cfgToggleKeyBtn.disabled = isDemo;
+    els.cfgApiKey.disabled = isDemo || els.cfgClearKey.checked;
+    els.cfgToggleKeyBtn.disabled = els.cfgApiKey.disabled;
   }
 
   function populateSettingsDialog(cfg) {
@@ -1154,8 +1268,8 @@
     els.cfgPersistEnv.checked = false;
 
     if (cfg.has_api_key) {
-      els.cfgKeyStatus.textContent = `当前已保存密钥（${cfg.api_key_masked}）；输入框留空则保持不变`;
-      els.cfgApiKey.placeholder = `已配置 (${cfg.api_key_masked})，留空保持不变`;
+      els.cfgKeyStatus.textContent = `当前已保存密钥（${cfg.api_key_masked}）；仅同一端点可留空复用`;
+      els.cfgApiKey.placeholder = `已配置 (${cfg.api_key_masked})，仅同一端点可复用`;
       els.cfgClearKeyRow.classList.remove("is-hidden");
     } else {
       els.cfgKeyStatus.textContent = "当前未配置外部 API Key（离线 Demo 或本机 Ollama 无需密钥）";
@@ -1168,6 +1282,8 @@
       const btn = el("button", "btn btn-secondary btn-sm", preset.label);
       btn.type = "button";
       btn.addEventListener("click", () => {
+        els.cfgApiKey.value = "";
+        els.cfgClearKey.checked = false;
         els.cfgMode.value = preset.llm_mode;
         els.cfgBaseUrl.value = preset.llm_base_url;
         els.cfgModel.value = preset.llm_model;
@@ -1206,6 +1322,15 @@
   els.cfgCancelBtn.addEventListener("click", () => closeSettingsDialog());
   els.cfgCloseBtn.addEventListener("click", () => closeSettingsDialog());
   els.cfgMode.addEventListener("change", () => syncCfgFieldStates());
+  els.cfgClearKey.addEventListener("change", () => {
+    els.cfgApiKey.value = "";
+    syncCfgFieldStates();
+  });
+  els.cfgBaseUrl.addEventListener("input", () => {
+    els.cfgApiKey.value = "";
+    showCfgFeedback("地址已改变，需重新输入密钥或明确清除。自定义地址需管理员批准。");
+  });
+  els.settingsDialog.addEventListener("close", () => { els.cfgApiKey.value = ""; });
 
   els.settingsDialog.addEventListener("click", (ev) => {
     if (ev.target === els.settingsDialog) {
@@ -1220,7 +1345,7 @@
   });
 
   els.cfgTestBtn.addEventListener("click", async () => {
-    els.cfgTestBtn.disabled = true;
+    els.cfgSaveBtn.disabled = els.cfgTestBtn.disabled = true;
     showCfgFeedback("正在探测目标 API 连通性（GET /models）…", "info");
     try {
       const res = await apiFetch("/api/v1/llm-config/test", {
@@ -1229,21 +1354,22 @@
           llm_mode: els.cfgMode.value,
           llm_base_url: els.cfgBaseUrl.value.trim(),
           llm_model: els.cfgModel.value.trim(),
-          llm_api_key: els.cfgApiKey.value.trim() || null,
+          llm_api_key: els.cfgApiKey.value || null,
+          clear_api_key: els.cfgClearKey.checked,
         },
       });
       showCfgFeedback(res.message || "检测完成", res.reachable ? "ok" : "err");
     } catch (err) {
       showCfgFeedback(`连通性检测失败：${err.message}`, "err");
     } finally {
-      els.cfgTestBtn.disabled = false;
+      els.cfgSaveBtn.disabled = els.cfgTestBtn.disabled = false;
     }
   });
 
   els.settingsForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const wasPersisted = els.cfgPersistEnv.checked;
-    els.cfgSaveBtn.disabled = true;
+    els.cfgTestBtn.disabled = els.cfgSaveBtn.disabled = true;
     showCfgFeedback("正在校验并热切换推理引擎…", "info");
     try {
       const updated = await apiFetch("/api/v1/llm-config", {
@@ -1252,7 +1378,7 @@
           llm_mode: els.cfgMode.value,
           llm_base_url: els.cfgBaseUrl.value.trim(),
           llm_model: els.cfgModel.value.trim(),
-          llm_api_key: els.cfgApiKey.value.trim() || null,
+          llm_api_key: els.cfgApiKey.value || null,
           clear_api_key: els.cfgClearKey.checked,
           persist_to_env: wasPersisted,
         },
@@ -1268,7 +1394,7 @@
     } catch (err) {
       showCfgFeedback(`保存失败：${err.message}`, "err");
     } finally {
-      els.cfgSaveBtn.disabled = false;
+      els.cfgTestBtn.disabled = els.cfgSaveBtn.disabled = false;
     }
   });
 
@@ -1276,11 +1402,10 @@
   window.addEventListener("pagehide", closeStream);
   window.addEventListener("beforeunload", closeStream);
 
-  // 初始化装载
-  refreshHealth();
-  refreshRunHistory();
-  refreshSkills();
-  refreshWiki();
-  refreshAudit();
-  refreshMcpConfig();
+  function loadPanels() {
+    refreshAllPanels();
+    refreshSkills();
+    refreshMcpConfig();
+  }
+  loadPanels();
 })();

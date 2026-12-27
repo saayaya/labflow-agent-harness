@@ -44,29 +44,26 @@ async def test_live_client_single_flight_login_no_cookie_and_contract_parity() -
                 json={"ok": False, "error": {"code": "TOKEN_EXPIRED", "message": "Token 已过期"}},
             )
 
-        if request.url.path == "/api/v1/tasks" and request.method == "GET":
-            assert request.url.params.get("limit") == "100"
+        if request.url.path == "/api/v1/tasks/9" and request.method == "GET":
             return httpx.Response(
                 200,
                 json={
                     "ok": True,
-                    "data": [
-                        {
-                            "id": 9,
-                            "title": "实机任务样本",
-                            "description": "来自作业 1",
-                            "status": "TODO",
-                            "priority": "HIGH",
-                            "dueDate": "2026-12-31T23:59:00+08:00",
-                            "teamId": 2,
-                            "team": {"code": "AI-02"},
-                            "creatorId": 3,
-                            "creator": {"name": "Agent 助手"},
-                            "assigneeId": 3,
-                            "assignee": {"name": "Agent 助手"},
-                            "updatedAt": "2026-12-26T10:00:00+08:00",
-                        }
-                    ],
+                    "data": {
+                        "id": 9,
+                        "title": "实机任务样本",
+                        "description": "来自作业 1",
+                        "status": "TODO",
+                        "priority": "HIGH",
+                        "dueDate": "2026-12-31T23:59:00+08:00",
+                        "teamId": 2,
+                        "team": {"code": "AI-02"},
+                        "creatorId": 3,
+                        "creator": {"name": "Agent 助手"},
+                        "assigneeId": 3,
+                        "assignee": {"name": "Agent 助手"},
+                        "updatedAt": "2026-12-26T10:00:00+08:00",
+                    },
                 },
             )
 

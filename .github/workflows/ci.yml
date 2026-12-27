@@ -24,7 +24,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          version: "0.6.14"
+          version: "0.11.11"
           enable-cache: true
 
       - name: Set up Python 3.12
@@ -39,7 +39,23 @@ jobs:
       - name: Strict static typecheck with mypy
         run: uv run mypy src
 
+      - name: Verify isolated Wiki imports
+        run: uv run --frozen pytest --collect-only tests/test_wiki_fts.py
+
       - name: Run full test suite (Wiki FTS5, MCP 2.3.0 stdio, Guardrails, FastAPI SSE/HITL)
         env:
           PYTHONUTF8: "1"
         run: uv run pytest -v
+
+      - name: Install Node for browser regression
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check authenticated console and accessibility
+        if: runner.os == 'Linux'
+        working-directory: tests/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm test

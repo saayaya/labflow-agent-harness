@@ -1,22 +1,27 @@
-"""Agent Harness 核心引擎导出。"""
+"""按需导出核心组件，避免初始化期间形成 Wiki 与 Harness 的循环依赖。"""
 
-from labflow_agent.harness.context import ContextBuilder
-from labflow_agent.harness.guardrails import AuditLogger, GuardrailError, HitlApprovalService
-from labflow_agent.harness.llm_client import DemoLLMClient, LLMClient, OpenAICompatibleLLMClient
-from labflow_agent.harness.loop import ReActHarnessEngine, RunEventBus
-from labflow_agent.harness.manager import RunManager
-from labflow_agent.harness.skill_loader import SkillLoader
+from importlib import import_module
+from typing import Any
 
-__all__ = [
-    "AuditLogger",
-    "ContextBuilder",
-    "DemoLLMClient",
-    "GuardrailError",
-    "HitlApprovalService",
-    "LLMClient",
-    "OpenAICompatibleLLMClient",
-    "ReActHarnessEngine",
-    "RunEventBus",
-    "RunManager",
-    "SkillLoader",
-]
+_EXPORTS = {
+    "AuditLogger": "guardrails",
+    "ContextBuilder": "context",
+    "DemoLLMClient": "llm_client",
+    "GuardrailError": "guardrails",
+    "HitlApprovalService": "guardrails",
+    "LLMClient": "llm_client",
+    "OpenAICompatibleLLMClient": "llm_client",
+    "ReActHarnessEngine": "loop",
+    "RunEventBus": "loop",
+    "RunManager": "manager",
+    "SkillLoader": "skill_loader",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(f".{_EXPORTS[name]}", __name__), name)
+    globals()[name] = value
+    return value

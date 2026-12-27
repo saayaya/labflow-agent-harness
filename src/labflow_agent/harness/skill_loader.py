@@ -10,6 +10,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from labflow_agent.harness.guardrails import check_no_symlink_components
+from labflow_agent.harness.safe_files import read_markdown
 from labflow_agent.wiki.store import SAFE_SLUG_RE, WINDOWS_RESERVED_NAMES
 
 SAFE_REF_FILE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}\.md$")
@@ -27,6 +28,7 @@ class SkillCatalogItem(BaseModel):
     title: str
     when_to_use: str
     references: list[str] = Field(default_factory=list)
+    source_bytes: int = Field(exclude=True)
     l1_tokens: int
     l2_tokens: int
     total_tokens: int
@@ -57,7 +59,7 @@ class SkillLoader:
 
     def __init__(self, skills_dir: Path) -> None:
         self._skills_dir_raw = skills_dir
-        self._skills_dir = skills_dir.resolve()
+        self._skills_dir = skills_dir.absolute()
 
     def _validate_skill_name(self, name: str) -> str:
         cleaned = name.strip().lower()
@@ -102,13 +104,14 @@ class SkillLoader:
             if not skill_md.is_file() or not skill_md.resolve().is_relative_to(self._skills_dir):
                 continue
 
-            raw_text = skill_md.read_text(encoding="utf-8")
+            raw_text = read_markdown(skill_md, self._skills_dir_raw, metadata_only=True)
             meta, _body = _parse_frontmatter(raw_text)
             title = str(meta.get("title") or skill_name)
             when_to_use = str(meta.get("when_to_use") or "")
             raw_refs = meta.get("references")
             refs: list[str] = []
-            ref_tokens = 0
+            l2_bytes = skill_md.lstat().st_size
+            full_bytes = l2_bytes
             if isinstance(raw_refs, list):
                 for r in raw_refs:
                     r_name = str(r).strip()
@@ -125,11 +128,12 @@ class SkillLoader:
                             self._skills_dir
                         ):
                             refs.append(r_name)
-                            ref_tokens += estimate_tokens(ref_path.read_text(encoding="utf-8"))
+                            full_bytes += 1 + ref_path.lstat().st_size
 
-            l1_line = f"- {skill_name} ({title}): {when_to_use}"
+            refs_hint = f" [L3 细则: {', '.join(refs)}]" if refs else ""
+            l1_line = f"- {skill_name}（{title}）：{when_to_use}{refs_hint}"
             l1_tokens = estimate_tokens(l1_line)
-            l2_tokens = estimate_tokens(raw_text)
+            l2_tokens = math.ceil(l2_bytes / 3)
             items.append(
                 SkillCatalogItem(
                     name=skill_name,
@@ -138,7 +142,8 @@ class SkillLoader:
                     references=refs,
                     l1_tokens=l1_tokens,
                     l2_tokens=l2_tokens,
-                    total_tokens=l2_tokens + ref_tokens,
+                    total_tokens=math.ceil(full_bytes / 3),
+                    source_bytes=full_bytes,
                 )
             )
         return items
@@ -157,7 +162,7 @@ class SkillLoader:
             raise FileNotFoundError(f"技能不存在: {safe_name}")
 
         skill_md_path = self._safe_resolve_file(raw_skill_dir, Path("SKILL.md"))
-        raw_md = skill_md_path.read_text(encoding="utf-8")
+        raw_md = read_markdown(skill_md_path, self._skills_dir_raw)
         meta, _ = _parse_frontmatter(raw_md)
         raw_refs = meta.get("references")
         available_refs = (
@@ -189,7 +194,9 @@ class SkillLoader:
                 "reference_file 仅允许安全纯文件名（如 template.md），严禁路径分隔符或系统保留名"
             )
         ref_path = self._safe_resolve_file(raw_skill_dir / "references", Path(clean_ref))
-        ref_text = ref_path.read_text(encoding="utf-8")
+        if clean_ref not in available_refs:
+            raise ValueError("该文件未在技能的 L3 目录中声明")
+        ref_text = read_markdown(ref_path, self._skills_dir_raw)
         return SkillLoadResult(
             name=safe_name,
             level="L3",
@@ -202,15 +209,15 @@ class SkillLoader:
     def format_l1_prompt_block(self) -> tuple[str, int, int]:
         """返回 (<available_skills> 文本, L1 总 token, 若全量注入所需 token)。"""
         catalog = self.list_l1_catalog()
-        if not catalog:
-            return "<available_skills>\n（无可用技能）\n</available_skills>", 0, 0
         lines = ["<available_skills>"]
-        l1_sum = 0
-        full_sum = 0
         for item in catalog:
             refs_hint = f" [L3 细则: {', '.join(item.references)}]" if item.references else ""
             lines.append(f"- {item.name}（{item.title}）：{item.when_to_use}{refs_hint}")
-            l1_sum += item.l1_tokens
-            full_sum += item.total_tokens
         lines.append("</available_skills>")
-        return "\n".join(lines), l1_sum, full_sum
+        block = "\n".join(lines)
+        # 基线是相同标签内按目录顺序以换行拼接所有 L2/L3 原文。
+        # 用实际文件字节数，不在 L1 阶段载入完整正文或调用模型分词器。
+        full_bytes = (
+            len(lines[0]) + len(lines[-1]) + 1 + sum(1 + item.source_bytes for item in catalog)
+        )
+        return block, estimate_tokens(block), math.ceil(full_bytes / 3)

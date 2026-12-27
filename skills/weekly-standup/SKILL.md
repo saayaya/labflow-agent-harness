@@ -12,8 +12,8 @@ references:
 面向高校课程小组与科研课题组导师/成员，输出结构紧凑、数据真实、带精确引用的中文周报。
 
 ## 执行步骤
-1. 先调用 `list_tasks` 获取当前可见任务全景，确认 `TODO`、`IN_PROGRESS`、`DONE` 三列分布。
-2. 再调用 `list_tasks(due_before=...)` 或读取 `labflow://tasks/overdue` 识别已逾期及 48 小时内到期的高风险任务。
+1. 先调用 `list_tasks` 获取当前可见任务全景，按 summary.counts 与 total 汇总。明细和样例可能截断，禁止将明细长度当作总数。
+2. 如需风险明细，可调用 `list_tasks(due_before=...)` 或读取 `labflow://tasks/overdue` 识别已逾期及 48 小时内到期的高风险任务。
 3. 如需严格排版格式，按需调用 `load_skill("weekly-standup", "template.md")` 获取 L3 模板细则。
 4. 输出须包含：本周核心结论、逾期/临期风险预警、已完成与进行中明细、下周行动建议。
 

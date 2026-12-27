@@ -1034,9 +1034,6 @@ body {
     grid-template-columns: 1fr;
   }
 
-  .form-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 /* In-page LLM API Settings Dialog */
@@ -1163,4 +1160,28 @@ body {
   gap: 10px;
   padding-top: 10px;
   border-top: 1px solid var(--border);
+}
+
+.settings-dialog {
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+}
+.settings-dialog .field-hint,
+.settings-dialog .pane-hint,
+.hitl-kv dd,
+.hitl-card .item-desc {
+  overflow-wrap: anywhere;
+}
+.settings-dialog .text-input { max-width: 100%; }
+.settings-dialog :disabled { cursor: not-allowed; }
+#access-dialog { width: min(420px, calc(100vw - 24px)); }
+#access-dialog .text-input { height: 38px; }
+::placeholder { color: #52617a; opacity: 1; }
+@media (max-width: 640px) {
+  .form-grid { grid-template-columns: minmax(0, 1fr); }
+  .dialog-body { padding: 14px; gap: 10px; }
+  .dialog-header { flex-wrap: wrap; }
+  .dialog-header > div { flex: 1 1 170px; }
+  .dialog-footer, .dialog-footer .btn-row { flex-wrap: wrap; }
+  .status-pills, .brand-group, .workbench, .pane { min-width: 0; }
 }

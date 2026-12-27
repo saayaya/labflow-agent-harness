@@ -1,11 +1,13 @@
 ### LabFlow Agent Harness REST & SSE API 示例（VS Code REST Client / JetBrains HTTP Client）
 @baseUrl = http://127.0.0.1:8000
+### 默认仅使用本机 Demo。若启用 HARNESS_API_KEY，请另加 X-API-Key。
+### 操作者示例使用 REST Client 进程环境引用，切勿在此文件粘贴真实凭据。
 
-### 1. 服务健康检查（含 SQLite WAL、Skills Token 节省与作业 1 公开健康探针）
+### 1. 服务健康检查（含 SQLite WAL、Skills 片段估算与作业 1 公开健康探针）
 GET {{baseUrl}}/api/v1/health
 Accept: application/json
 
-### 2. 查看 Skills 三层渐进式披露目录与 Token 节省对比
+### 2. 查看 Skills 三层渐进式披露目录与 片段估算对比
 GET {{baseUrl}}/api/v1/skills
 Accept: application/json
 
@@ -36,7 +38,7 @@ Content-Type: application/json
   "session_id": "rest-client-demo"
 }
 
-### 7. 订阅该 Run 的零丢包 SSE 流（支持 Last-Event-ID 断线续传）
+### 7. 订阅该 Run 的可回放 SSE 流（支持 Last-Event-ID 断线续传）
 GET {{baseUrl}}/api/v1/runs/{{standupRun.response.body.data.id}}/stream
 Accept: text/event-stream
 
@@ -56,6 +58,7 @@ Accept: application/json
 
 ### 10. 人类拒绝（或改为 /approve 批准）高危操作
 POST {{baseUrl}}/api/v1/runs/{{hitlRun.response.body.data.id}}/reject
+X-Operator-Key: {{$processEnv HARNESS_OPERATOR_KEY}}
 Content-Type: application/json
 
 {
@@ -69,3 +72,19 @@ Accept: application/json
 ### 12. 获取外部 MCP 2.3.0 宿主接入配置模板
 GET {{baseUrl}}/api/v1/mcp-config
 Accept: application/json
+
+### 13. 查看当前脱敏配置、允许的模板
+GET {{baseUrl}}/api/v1/llm-config
+
+### 14. 离线连通测试，无外部请求
+POST {{baseUrl}}/api/v1/llm-config/test
+X-Operator-Key: {{$processEnv HARNESS_OPERATOR_KEY}}
+Content-Type: application/json
+
+{
+  "llm_mode": "demo"
+}
+
+### 15. 同步本地目录及上游可见 Wiki
+POST {{baseUrl}}/api/v1/wiki/sync
+X-Operator-Key: {{$processEnv HARNESS_OPERATOR_KEY}}

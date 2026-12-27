@@ -118,6 +118,7 @@ async def test_api_sse_replay_and_full_hitl_approve_reject(test_settings: Settin
         mgr = app.state.manager
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as c:
+            c.headers["X-Operator-Key"] = app.state.operator
             # 1) 发起周报运行 -> 等待收敛 -> 测试 SSE 全量回放与 after_seq 增量回放
             r_create = await c.post("/api/v1/runs", json={"prompt": "请生成 AI-02 本周周报"})
             assert r_create.status_code == 201
@@ -193,6 +194,7 @@ async def test_skills_wiki_audit_and_static_security_invariants(test_settings: S
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as c:
+            c.headers["X-Operator-Key"] = app.state.operator
             sk = (await c.get("/api/v1/skills")).json()["data"]
             assert sk["metrics"]["saved_percent"] > 50
 
@@ -253,7 +255,7 @@ async def test_skills_wiki_audit_and_static_security_invariants(test_settings: S
             sw_data = sw.json()["data"]
             assert sw_data["llm_mode"] == "openai"
             assert sw_data["has_api_key"] is True
-            assert sw_data["api_key_masked"] == "sk-***9876"
+            assert sw_data["api_key_masked"] == "***9876"
             assert "sk-secret-key-9876" not in sw.text
 
             # 留空 api_key 修改模型名时自动保留已存密钥
@@ -266,7 +268,7 @@ async def test_skills_wiki_audit_and_static_security_invariants(test_settings: S
                 },
             )
             assert sw2.status_code == 200
-            assert sw2.json()["data"]["api_key_masked"] == "sk-***9876"
+            assert sw2.json()["data"]["api_key_masked"] == "***9876"
 
             # 审计日志含 LLM_CONFIG_UPDATED 但绝不含明文密钥
             audits = (await c.get("/api/v1/audit?limit=10")).json()["data"]["logs"]

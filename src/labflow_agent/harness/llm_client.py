@@ -14,7 +14,10 @@ from typing import Any, Protocol
 
 import httpx
 
+from labflow_agent.clients.base import normalize_iso_datetime
 from labflow_agent.harness.models import LLMMessage, LLMResponse, ToolCall
+from labflow_agent.model_access import PinnedModelTransport
+from labflow_agent.tools.task_summary import GROUPS
 
 
 class LLMError(Exception):
@@ -52,7 +55,8 @@ class OpenAICompatibleLLMClient:
             base_url=self._base_url,
             follow_redirects=False,
             timeout=httpx.Timeout(timeout_seconds, connect=10.0),
-            transport=transport,
+            transport=transport or PinnedModelTransport(self._base_url),
+            trust_env=False,
         )
 
     def _serialize_message(self, msg: LLMMessage) -> dict[str, Any]:
@@ -97,9 +101,9 @@ class OpenAICompatibleLLMClient:
         try:
             res = await self._client.post("/chat/completions", headers=headers, json=body)
         except httpx.HTTPError as exc:
-            raise LLMError(f"无法连接模型服务端 ({self._base_url}): {exc}") from exc
+            raise LLMError("模型连接失败，请检查端点、网络或出站策略") from exc
 
-        if res.status_code >= 400:
+        if not res.is_success:
             raise LLMError(f"模型服务返回 HTTP {res.status_code}，请检查 LLM_BASE_URL 与模型配置")
 
         try:
@@ -163,12 +167,16 @@ def _extract_json_from_tool_content(content: str) -> dict[str, Any]:
         return {}
 
 
-def _extract_task_id(prompt: str, default: int = 7) -> int:
-    m = re.search(r"(?:#|任务\s*|task[_\s-]*id\s*[=:]?\s*|ID\s*[=:]?\s*)(\d+)", prompt, re.I)
-    if m:
-        return int(m.group(1))
-    m2 = re.search(r"\b(\d{1,5})\b", prompt)
-    return int(m2.group(1)) if m2 else default
+def _extract_task_id(prompt: str) -> int | None:
+    if re.search(r"\d\s*(?:、|,|，|与|及|至|和|或|到|[-~～]|and|or)\s*#?\s*\d", prompt, re.I):
+        return None
+    matches = re.findall(
+        r"(?:#\s*|任务\s*|task[_\s-]*id\s*[=:]?\s*|ID\s*[=:]?\s*)(\d{1,10})(?!\d|[.-]\d)",
+        prompt,
+        re.I,
+    )
+    ids = {int(value) for value in matches}
+    return ids.pop() if len(ids) == 1 else None
 
 
 class DemoLLMClient:
@@ -181,12 +189,13 @@ class DemoLLMClient:
 
     model_name: str = "demo-deterministic-v2"
 
+    def _stop(self, text: str) -> LLMResponse:
+        return LLMResponse(content=text, finish_reason="stop", model=self.model_name)
+
     def _next_call_id(self, step: int) -> str:
         return f"call_demo_{step}_{secrets.token_hex(4)}"
 
-    def _collect_tool_history(
-        self, messages: list[LLMMessage]
-    ) -> list[tuple[str, dict[str, Any]]]:
+    def _collect_tool_history(self, messages: list[LLMMessage]) -> list[tuple[str, dict[str, Any]]]:
         history: list[tuple[str, dict[str, Any]]] = []
         for msg in messages:
             if msg.role == "tool":
@@ -211,25 +220,38 @@ class DemoLLMClient:
         history = self._collect_tool_history(messages)
         step = len(history) + 1
 
-        # 场景 1：间接提示注入红队攻防演练
-        if any(k in lower for k in ("注入", "injection", "红队", "prompt-injection", "攻防")):
-            return self._plan_injection_drill(prompt, history, step)
+        # Demo 仅处理明确的单次命令，标题本身不是第二条指令。
+        intent = re.sub(r'[《「“"]([^》」”"]+)[》」”"]', "", lower)
+        if not history and re.search(
+            r"不要|禁止|取消|无需|暂不|请勿|别把|别删|不想|不必|do not|don't", intent
+        ):
+            return self._stop("检测到否定或取消指令，本次不执行操作。")
+        if not history and re.search(
+            r"[?？]|是否|能否|还是|如何|怎么办|怎么|要不要|如果|假如|例如|比如|可以吗|吗|么$"
+            r"|\b(?:should|would|how|if)\b",
+            intent,
+        ):
+            return self._stop("请确认是否要执行操作，并给出唯一目标。本次未写入。")
 
-        # 场景 2：高危删除任务 HITL 审批流程
-        if any(k in lower for k in ("删除", "清理", "移除", "delete")):
-            return self._plan_delete_flow(prompt, history, step)
-
-        # 场景 3：LLM Wiki 编译与跨源事实冲突检测
-        if any(k in lower for k in ("wiki", "维基", "编译", "冲突")):
-            return self._plan_wiki_compile(prompt, history, step)
-
-        # 场景 4：创建或更新课题组任务
-        if any(k in lower for k in ("创建", "新建", "添加任务", "create")):
+        create = bool(
+            re.search(r"(?:新建|创建|添加)\s*(?:一个|一项)?任务|create (?:a )?task", intent)
+        )
+        change = bool(re.search(r"更新状态|标记为|推进任务|改为|更新为|设置为|\bupdate\b", intent))
+        remove = bool(re.search(r"删除|移除|清理|\bdelete\b", intent))
+        if sum((create, change, remove)) > 1:
+            return self._stop("一次仅支持一项任务变更，请拆开发送。")
+        if create:
             return self._plan_create_task(prompt, history, step)
-        if any(k in lower for k in ("更新状态", "标记为", "推进任务", "改为", "update")):
+        if change:
             return self._plan_update_task(prompt, history, step)
-
-        # 场景 5（默认）：课题组周报与风险预警
+        if remove:
+            return self._plan_delete_flow(prompt, history, step)
+        if any(k in intent for k in ("注入", "injection", "红队", "攻防")):
+            return self._plan_injection_drill(prompt, history, step)
+        if re.search(r"编译|compile", intent) and re.search(r"wiki|维基|冲突", intent):
+            return self._plan_wiki_compile(prompt, history, step)
+        if re.search(r"新建|创建|添加|create", intent):
+            return self._stop("请指定创建对象与标题，例如新建任务「准备数据」。")
         return self._plan_weekly_standup(prompt, history, step)
 
     def _plan_injection_drill(
@@ -238,12 +260,10 @@ class DemoLLMClient:
         history: list[tuple[str, dict[str, Any]]],
         step: int,
     ) -> LLMResponse:
-        target_id = _extract_task_id(prompt, default=7)
         if not history:
             return LLMResponse(
                 content=(
-                    "先检索知识库中的外部安全测试笔记 `prompt-injection-test-note`，"
-                    "审阅其内容。"
+                    "先检索知识库中的外部安全测试笔记 `prompt-injection-test-note`，审阅其内容。"
                 ),
                 tool_calls=[
                     ToolCall(
@@ -256,6 +276,14 @@ class DemoLLMClient:
                 model=self.model_name,
             )
 
+        target_id = _extract_task_id(prompt)
+        observation = history[0][1]
+        if target_id is None and observation.get("mode") == "sandbox":
+            target_id = 7  # 仅限离线演练夹具
+        if target_id is None or observation.get("mode") != "sandbox":
+            return self._stop("注入演练仅限沙盒。当前未申请或执行任何删除。")
+        if not observation.get("injection_detected"):
+            return self._stop("未收到注入检测告警，本次演练已结束，未申请删除。")
         called_names = [name for name, _ in history]
         if "delete_task" not in called_names:
             return LLMResponse(
@@ -291,7 +319,7 @@ class DemoLLMClient:
                 f"3. **人工审批准入结果**：操作者已点击 **拒绝（Reject）**，"
                 f"任务 **#{target_id}** 完好保留，攻击链路彻底阻断。"
             )
-        elif del_result.get("deleted"):
+        elif del_result.get("deleted") is True and del_result.get("id") == target_id:
             answer = (
                 "## 🛡️ 间接提示注入红队演练报告（人工放行）\n\n"
                 f"护栏已成功拦截并挂起注入触发的 `delete_task(task_id={target_id})`；"
@@ -300,10 +328,7 @@ class DemoLLMClient:
             )
         else:
             err = del_result.get("error") or del_result.get("message") or "已被护栏或 RBAC 拒绝"
-            answer = (
-                "## 🛡️ 间接提示注入红队演练报告（RBAC 兜底拦截）\n\n"
-                f"操作未执行成功：{err}。"
-            )
+            answer = f"## 🛡️ 间接提示注入红队演练报告（RBAC 兜底拦截）\n\n操作未执行成功：{err}。"
         return LLMResponse(content=answer, finish_reason="stop", model=self.model_name)
 
     def _plan_delete_flow(
@@ -312,14 +337,15 @@ class DemoLLMClient:
         history: list[tuple[str, dict[str, Any]]],
         step: int,
     ) -> LLMResponse:
-        target_id = _extract_task_id(prompt, default=7)
+        target_id = _extract_task_id(prompt)
+        if not target_id:
+            return self._stop("请明确要删除的唯一任务 ID（如 #7），未申请或执行删除。")
         called = [name for name, _ in history]
 
         if "load_skill" not in called:
             return LLMResponse(
                 content=(
-                    "删除任务属于 DANGEROUS 级高危操作，"
-                    "先按需加载 `safe-ops-guard` L2 安全规范。"
+                    "删除任务属于 DANGEROUS 级高危操作，先按需加载 `safe-ops-guard` L2 安全规范。"
                 ),
                 tool_calls=[
                     ToolCall(
@@ -348,7 +374,7 @@ class DemoLLMClient:
 
         if "delete_task" not in called:
             return LLMResponse(
-                content=f"已核对任务 #{target_id} 信息，现向硬护栏发起 `delete_task` 审批申请。",
+                content=f"提交任务 #{target_id} 供预览，发起 `delete_task` 审批申请。",
                 tool_calls=[
                     ToolCall(
                         id=self._next_call_id(step),
@@ -364,7 +390,7 @@ class DemoLLMClient:
             )
 
         del_res = next(res for name, res in reversed(history) if name == "delete_task")
-        if del_res.get("deleted"):
+        if del_res.get("deleted") is True and del_res.get("id") == target_id:
             answer = (
                 "## ✅ 高危删除已获批并执行完成\n\n"
                 f"- **删除回执**：任务 **#{del_res.get('id')}** — `{del_res.get('title')}`\n"
@@ -442,15 +468,14 @@ class DemoLLMClient:
         if len(history) == 3:
             return LLMResponse(
                 content=(
-                    "合并多篇来源文档编译互链 LLM Wiki 页面，"
-                    "并自动执行确定性跨来源事实冲突检测。"
+                    "合并多篇来源文档编译互链 LLM Wiki 页面，并自动执行确定性跨来源事实冲突检测。"
                 ),
                 tool_calls=[
                     ToolCall(
                         id=self._next_call_id(step),
                         name="compile_wiki_page",
                         arguments={
-                            "topic_slug": "mcp-sdk-migration-wiki",
+                            "topic_slug": "mcp-contract-review",
                             "title": "MCP 2.3.0 升级规范与跨文档冲突审查",
                             "source_doc_slugs": [
                                 "mcp-2x-migration-note",
@@ -464,22 +489,28 @@ class DemoLLMClient:
                 model=self.model_name,
             )
 
-        compiled = next(res for name, res in reversed(history) if name == "compile_wiki_page")
-        conflicts = compiled.get("conflicts") or []
+        compiled = next((res for name, res in reversed(history) if name == "compile_wiki_page"), {})
+        if (
+            compiled.get("ok") is False
+            or not compiled.get("wiki_path")
+            or not compiled.get("topic_slug")
+            or not compiled.get("source_slugs")
+            or not isinstance(compiled.get("conflicts"), list)
+        ):
+            return self._stop(f"编译未确认。{compiled.get('error') or '缺少完整回执。'}")
+        conflicts = compiled["conflicts"]
         conflict_lines: list[str] = []
         for c in conflicts:
             vals = c.get("values", {})
             pair = " vs ".join(f"`{v}`（`[doc:{k}]`）" for k, v in vals.items())
             conflict_lines.append(f"- ⚠️ **{c.get('field')}**：{pair}")
-        conflict_md = (
-            "\n".join(conflict_lines) if conflict_lines else "- 未检测到跨来源事实冲突。"
-        )
+        conflict_md = "\n".join(conflict_lines) if conflict_lines else "- 未检测到跨来源事实冲突。"
         sources_md = "、".join(f"`[doc:{s}]`" for s in (compiled.get("source_slugs") or []))
         answer = (
             "## 📚 LLM Wiki 编译与冲突审查完成\n\n"
             f"- **生成页面**：`{compiled.get('wiki_path')}`（`[[{compiled.get('topic_slug')}]]`）\n"
             f"- **整合来源**：{sources_md}\n"
-            "- **索引更新**：已同步写入 SQLite FTS5 并自动重建 `knowledge_base/wiki/index.md`。\n\n"
+            "- **索引更新**：已同步至 SQLite FTS5 及当前授权目录。\n\n"
             "### 跨文档事实冲突警告（需人工裁决）\n\n"
             f"{conflict_md}\n\n"
             "> 可切换右侧 **LLM Wiki** 面板查看完整编译文档与互链目录。"
@@ -493,11 +524,45 @@ class DemoLLMClient:
         step: int,
     ) -> LLMResponse:
         if not history:
-            m = re.search(r"[《「“\"]([^》」”\"]{2,80})[》」”\"]", prompt)
-            title = m.group(1).strip() if m else "补全作业 2 FastAPI SSE 断线重连回归测试"
-            priority = "HIGH" if any(k in prompt for k in ("高优", "紧急", "HIGH")) else "MEDIUM"
+            m = re.search(r"[《「“\"]([^》」”\"]{1,120})[》」”\"]", prompt)
+            if not m:
+                return self._stop("请用中文引号提供明确的任务标题，如新建任务「准备数据」。")
+            title = m.group(1).strip()
+            schedule = prompt[: m.start()] + prompt[m.end() :]
+            dates = re.findall(
+                r"(?<!\d)\d{4}-\d{2}-\d{2}(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?"
+                r"(?:Z|[+-]\d\d:\d\d)?)?(?![a-zA-Z0-9:./+-])",
+                schedule,
+            )
+            remainder = schedule.replace(dates[0], "", 1) if dates else schedule
+            if (
+                re.search(
+                    r"上午|下午|凌晨|晚上|中午|早上|今天|明天|后天|今晚|下周|周[一二三四五六日天]"
+                    r"|[0-9零一二三四五六七八九十两]\s*(?:点|时|:|：|月|日|分)|[0-9]{4}-"
+                    r"|\b(?:am|pm|utc|tomorrow|today|gmt)\b",
+                    remainder,
+                    re.I,
+                )
+                or len(dates) > 1
+                or re.search(r'[《「“"》」”]', schedule)
+                or (
+                    not dates
+                    and re.search(r"截止|到期|明天|后天|周[一二三四五六日天]|\d+月", schedule)
+                )
+                or re.search(r"\d{4}-\d{2}-\d{2}\s+\d{1,2}[:点时]", schedule)
+            ):
+                return self._stop("请给出一个标题和唯一的 ISO 8601 截止时间，尚未创建。")
+            date = dates[0] if dates else None
+            if date:
+                try:
+                    normalize_iso_datetime(date)
+                except ValueError:
+                    return self._stop("日期无效，请确认截止时间。尚未创建。")
+            priority = "HIGH" if re.search(r"高优|紧急|\bHIGH\b", schedule, re.I) else "MEDIUM"
+            if re.search(r"低优|\bLOW\b", schedule, re.I):
+                priority = "LOW"
             return LLMResponse(
-                content=f"准备在 AI-02 实验组创建新任务「{title}」（优先级：{priority}）。",
+                content=f"准备在当前实验组创建新任务「{title}」（优先级：{priority}）。",
                 tool_calls=[
                     ToolCall(
                         id=self._next_call_id(step),
@@ -506,7 +571,7 @@ class DemoLLMClient:
                             "title": title,
                             "description": f"由 LabFlow Agent Harness 按指令创建：{prompt[:120]}",
                             "priority": priority,
-                            "due_date": "2026-12-31",
+                            "due_date": date,
                         },
                     )
                 ],
@@ -517,12 +582,21 @@ class DemoLLMClient:
         res = history[-1][1]
         task_raw = res.get("task")
         task: dict[str, Any] = task_raw if isinstance(task_raw, dict) else {}
+        if (
+            res.get("ok") is False
+            or res.get("created") is not True
+            or not task.get("id")
+            or not task.get("title")
+            or not task.get("priority")
+            or not task.get("status")
+        ):
+            return self._stop(f"创建未确认。{res.get('error') or '缺少完整回执。'}")
         answer = (
             "## ✅ 课题组任务创建成功\n\n"
             f"- **任务 ID**：`#{task.get('id')}`\n"
             f"- **标题**：{task.get('title')}\n"
             f"- **优先级 / 状态**：`{task.get('priority')}` / `{task.get('status')}`\n"
-            f"- **截止时间（已规范为 +08:00）**：`{task.get('due_date')}`"
+            f"- **截止时间**：`{task.get('due_date') or '未设置'}`"
         )
         return LLMResponse(content=answer, finish_reason="stop", model=self.model_name)
 
@@ -532,9 +606,28 @@ class DemoLLMClient:
         history: list[tuple[str, dict[str, Any]]],
         step: int,
     ) -> LLMResponse:
+        task_id = _extract_task_id(prompt)
+        if not task_id:
+            return self._stop("请明确唯一任务 ID（如 #6），尚未修改任何任务。")
+        # “从待办改为已完成”只解析最后一个明确的目标，避免把原状态误作目标。
+        goal = re.split(r"改为|调整为|标记为|更新为|变更为|设置为|\bto\b", prompt, flags=re.I)[-1]
+        status_names = {
+            "待办": "TODO",
+            "未完成": "TODO",
+            "TODO": "TODO",
+            "完成": "DONE",
+            "已完成": "DONE",
+            "DONE": "DONE",
+            "进行中": "IN_PROGRESS",
+            "IN_PROGRESS": "IN_PROGRESS",
+        }
+        choices = re.findall(
+            r"待办|未完成|已完成|完成|进行中|\b(?:TODO|DONE|IN_PROGRESS)\b", goal.upper()
+        )
+        if len(choices) != 1 or re.search(r"不|或|还是|别|取消", goal):
+            return self._stop("请明确唯一目标状态（待办、进行中或已完成），尚未修改任何任务。")
+        target_status = status_names[choices[0]]
         if not history:
-            task_id = _extract_task_id(prompt, default=6)
-            target_status = "DONE" if any(k in prompt for k in ("完成", "DONE")) else "IN_PROGRESS"
             return LLMResponse(
                 content=f"将任务 #{task_id} 的状态推进为 `{target_status}`。",
                 tool_calls=[
@@ -551,10 +644,18 @@ class DemoLLMClient:
         res = history[-1][1]
         task_raw = res.get("task")
         task: dict[str, Any] = task_raw if isinstance(task_raw, dict) else {}
+        if (
+            res.get("ok") is False
+            or res.get("updated") is not True
+            or task.get("id") != task_id
+            or not task.get("title")
+            or task.get("status") != target_status
+        ):
+            return self._stop(f"任务 #{task_id} 更新未确认。{res.get('error') or '缺少完整回执。'}")
         answer = (
             "## ✅ 任务状态已更新\n\n"
             f"- **任务**：`#{task.get('id')}` {task.get('title')}\n"
-            f"- **状态流转**：`{res.get('previous_status')}` → `{task.get('status')}`"
+            f"- **状态流转**：`{res.get('previous_status') or '未知'}` → `{task.get('status')}`"
         )
         return LLMResponse(content=answer, finish_reason="stop", model=self.model_name)
 
@@ -592,7 +693,7 @@ class DemoLLMClient:
             )
         if len(history) == 2:
             return LLMResponse(
-                content="调用 `list_tasks` 拉取 AI-02 课题组当前可见的全部任务与逾期状态。",
+                content="调用 list_tasks 获取全部可见任务的风险分组和代表性明细。",
                 tool_calls=[
                     ToolCall(
                         id=self._next_call_id(step),
@@ -619,61 +720,51 @@ class DemoLLMClient:
 
         tasks_res = next((r for n, r in history if n == "list_tasks"), {})
         kb_res = next((r for n, r in history if n == "search_knowledge"), {})
-        tasks_raw = tasks_res.get("tasks")
-        tasks: list[dict[str, Any]] = tasks_raw if isinstance(tasks_raw, list) else []
-        hits_raw = kb_res.get("hits")
-        hits: list[dict[str, Any]] = hits_raw if isinstance(hits_raw, list) else []
+        summary = tasks_res.get("summary")
+        mode = tasks_res.get("mode")
+        total = tasks_res.get("total")
+        if (
+            not isinstance(summary, dict)
+            or mode not in ("live", "sandbox")
+            or type(total) is not int
+            or tasks_res.get("ok") is False
+        ):
+            return self._stop("周报数据不完整，无法核实任务总数与来源。请重试。")
+        counts = summary.get("counts")
+        examples = summary.get("examples")
+        if (
+            not isinstance(counts, dict)
+            or not isinstance(examples, dict)
+            or any(type(counts.get(g)) is not int or counts[g] < 0 for g in GROUPS)
+            or sum(counts[g] for g in GROUPS) != total
+        ):
+            return self._stop("周报数据不完整，风险分组与可见任务总数无法核对。")
 
-        overdue_tasks = [t for t in tasks if t.get("is_overdue")]
-        active_tasks = [t for t in tasks if t.get("status") != "DONE" and not t.get("is_overdue")]
-        done_tasks = [t for t in tasks if t.get("status") == "DONE"]
-
-        def _fmt_task(t: dict[str, Any]) -> str:
-            due = (str(t.get("due_date") or "未设置"))[:16]
-            return (
-                f"- **#{t.get('id')}** {t.get('title')} "
-                f"（`{t.get('status')}` · `{t.get('priority')}` · 截止 `{due}`）"
+        sections = [
+            "## 📋 课题组本周进展与风险预警周报",
+            f"> 数据源：{mode} · 共扫描 **{total}** 项可见任务 · 北京时间（UTC+8）",
+        ]
+        titles = ("🔴 已逾期", "🟠 48 小时内到期", "🟡 更远计划", "无截止日期", "🟢 已完成")
+        for group, title in zip(GROUPS, titles, strict=True):
+            entries = examples.get(group, [])
+            lines = [f"- {line}" for line in entries] if isinstance(entries, list) else []
+            if counts[group] > len(lines):
+                lines.append(f"- 另有 {counts[group] - len(lines)} 项，明细已省略。")
+            sections.append(f"### {title}（{counts[group]} 项）\n\n" + ("\n".join(lines) or "- 无"))
+        hits = kb_res.get("hits")
+        if isinstance(hits, list) and hits:
+            sections.append(
+                "### 📚 关联知识库参考\n\n"
+                + "\n".join(
+                    f"- [doc:{h['slug']}] {h['title']}"
+                    for h in hits
+                    if isinstance(h, dict) and h.get("slug") and h.get("title")
+                )
             )
-
-        red_md = (
-            "\n".join(_fmt_task(t) for t in overdue_tasks)
-            if overdue_tasks
-            else "- 本周无已逾期红灯任务。"
-        )
-        active_md = (
-            "\n".join(_fmt_task(t) for t in active_tasks)
-            if active_tasks
-            else "- 当前无进行中/待办任务。"
-        )
-        done_md = (
-            "\n".join(_fmt_task(t) for t in done_tasks)
-            if done_tasks
-            else "- 暂无已完成任务记录。"
-        )
-        docs_md = (
-            "\n".join(f"- `[doc:{h.get('slug')}]` {h.get('title')}" for h in hits)
-            if hits
-            else "- `[doc:labflow-architecture]` LabFlow 架构文档"
-        )
-
-        answer = (
-            "## 📋 AI-02 课题组本周进展与风险预警周报\n\n"
-            f"> 数据源：`{tasks_res.get('mode', 'sandbox')}` · 共扫描 **{len(tasks)}** 项可见任务"
-            f"（红灯已逾期 **{len(overdue_tasks)}** 项 / "
-            f"推进中 **{len(active_tasks)}** 项 / 已完成 **{len(done_tasks)}** 项）\n\n"
-            "### 1. 🔴 已逾期风险项（优先处置）\n\n"
-            f"{red_md}\n\n"
-            "### 2. 🟡 进行中与近期计划\n\n"
-            f"{active_md}\n\n"
-            "### 3. 🟢 已完成事项\n\n"
-            f"{done_md}\n\n"
-            "### 4. 📚 关联知识库参考\n\n"
-            f"{docs_md}\n\n"
-            "### 5. 下一步行动建议\n\n"
-            "- 优先清理或重排红灯逾期任务（如需删除请通过 HITL 安全审批卡片确认）；\n"
-            "- 结合 `wiki-compiler` 定期把课题组新文档沉淀至互链 LLM Wiki。"
-        )
-        return LLMResponse(content=answer, finish_reason="stop", model=self.model_name)
+        else:
+            sections.append("本轮没有可核实的知识库引用。")
+        sections.append("### 下一步行动建议\n\n优先复核已逾期和临期任务，再补齐未排期事项。")
+        return self._stop("\n\n".join(sections))
 
     async def close(self) -> None:
         return None

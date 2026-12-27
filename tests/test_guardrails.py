@@ -279,8 +279,16 @@ async def test_expired_approval_returns_410_and_rbac_403_defense(
         stale_apr_after = await mgr.hitl.get_approval(stale_apr.id)
         assert stale_apr_after is not None and stale_apr_after.status == "EXPIRED"
 
-        # 2) 验证 RBAC 纵深防御：即使人工批准删除非本人创建的任务 #1，沙盒也按作业 1 规则 403 拦死
-        s2 = await mgr.start_run("请删除任务 #1")
+        # 跨组不可见目标在权限预览阶段就拒绝，不签发审批。
+        hidden = await mgr.start_run("请删除任务 #1")
+        await mgr.wait_all()
+        blocked = await mgr.engine.get_run_detail(hidden.id)
+        assert blocked is not None and blocked.status == "FAILED"
+        assert blocked.pending_approval is None
+        assert blocked.error_msg and "预览" in blocked.error_msg
+
+        # 同组可见但无权删除的 #5 可以预览，人工批准仍不得绕过最终 RBAC。
+        s2 = await mgr.start_run("请删除任务 #5")
         await mgr.wait_all()
         d2 = await mgr.engine.get_run_detail(s2.id)
         assert d2 is not None and d2.pending_approval is not None
@@ -292,6 +300,7 @@ async def test_expired_approval_returns_410_and_rbac_403_defense(
         done2 = await mgr.engine.get_run_detail(s2.id)
         assert done2 is not None and done2.status == "COMPLETED"
         assert done2.final_answer is not None and "RBAC" in done2.final_answer
+        assert await mgr.labflow.get_task(5) is not None
     finally:
         await mgr.shutdown()
 

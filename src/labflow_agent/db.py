@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS runs (
     user_prompt TEXT NOT NULL,
     status TEXT NOT NULL,
     llm_mode TEXT NOT NULL,
+    llm_fingerprint TEXT,
     labflow_mode TEXT NOT NULL,
     step_count INTEGER NOT NULL DEFAULT 0,
     max_steps INTEGER NOT NULL DEFAULT 8,
@@ -62,6 +63,16 @@ CREATE TABLE IF NOT EXISTS run_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_events_run_seq ON run_events(run_id, seq);
+
+-- 不重写旧库中已有的历史事件，拒绝将来的重复终态。
+CREATE TRIGGER IF NOT EXISTS one_run_terminal
+BEFORE INSERT ON run_events
+WHEN NEW.event_type IN ('completed','failed')
+ AND EXISTS (SELECT 1 FROM run_events WHERE run_id=NEW.run_id
+             AND event_type IN ('completed','failed'))
+BEGIN
+    SELECT RAISE(ABORT, 'run already terminated');
+END;
 
 CREATE TABLE IF NOT EXISTS hitl_approvals (
     id TEXT PRIMARY KEY,
@@ -191,9 +202,26 @@ class HarnessDatabase:
                     await conn.execute("ROLLBACK;")
                 raise
 
+    @asynccontextmanager
+    async def read_snapshot(self) -> AsyncIterator[aiosqlite.Connection]:
+        """WAL 读事务内的所有查询共享同一水位，禁止混合不同版本的状态和游标。"""
+        async with self.connect() as conn:
+            await conn.execute("PRAGMA query_only = ON;")
+            await conn.execute("BEGIN;")
+            try:
+                yield conn
+            finally:
+                await conn.rollback()
+
     async def initialize(self) -> None:
         async with self.connect() as conn:
             await conn.executescript(SCHEMA_SQL)
+        # 只增列，已有运行没有可信模型指纹，恢复时须拒绝。
+        async with self.write_tx() as conn:
+            async with conn.execute("PRAGMA table_info(runs);") as cur:
+                columns = {row["name"] for row in await cur.fetchall()}
+            if "llm_fingerprint" not in columns:
+                await conn.execute("ALTER TABLE runs ADD COLUMN llm_fingerprint TEXT;")
 
     async def check_health(self) -> dict[str, object]:
         async with self.connect() as conn:

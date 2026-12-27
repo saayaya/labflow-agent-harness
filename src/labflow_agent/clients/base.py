@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Protocol
 
@@ -24,6 +25,23 @@ class LabFlowError(Exception):
         self.message = message
 
 
+# ECMAScript String.trim() 的空白集合，包含 BOM，不使用 Python 额外的控制空白。
+_JS_TRIM = (
+    "\t\n\v\f\r \u00a0\ufeff\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+_TEXT_LIMITS = {"title": (2, 120), "description": (0, 2000), "q": (0, 100), "tag": (0, 24)}
+
+
+def web_text(raw: str, field_name: str) -> str:
+    """与 Web 的 Zod 和 URL 参数校验统一，先去首尾空白，再按 UTF-16 代码单元计数。"""
+    cleaned = raw.strip(_JS_TRIM)
+    minimum, maximum = _TEXT_LIMITS[field_name]
+    if not minimum <= len(cleaned.encode("utf-16-le")) // 2 <= maximum:
+        raise ValueError(f"{field_name} 长度须为 {minimum}–{maximum} 个 UTF-16 代码单元")
+    return cleaned
+
+
 def normalize_iso_datetime(raw: str) -> str:
     """将日期或无时区时间戳规范为带时区 ISO-8601，确保严格通过作业 1 Zod isoDatetimeSchema。"""
     cleaned = raw.strip()
@@ -34,6 +52,13 @@ def normalize_iso_datetime(raw: str) -> str:
             hour=23, minute=59, second=0, tzinfo=BEIJING_TZ
         )
         return dt.isoformat()
+    # fromisoformat 会把 +08:90 自动进位，先按与 Web 一致的偏移范围校验。
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?"
+        r"(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?",
+        cleaned,
+    ):
+        raise ValueError("需要有效的 ISO 8601 日期时间及合法时区偏移")
     candidate = cleaned.replace("Z", "+00:00")
     dt = datetime.fromisoformat(candidate)
     if dt.tzinfo is None:
@@ -96,6 +121,8 @@ class DeleteReceipt(BaseModel):
 class LabFlowClient(Protocol):
     mode: Literal["sandbox", "live"]
 
+    def authority(self) -> str: ...
+
     async def check_public_health(self) -> dict[str, object]: ...
 
     async def list_teams(self, q: str | None = None) -> list[TeamItem]: ...
@@ -108,7 +135,7 @@ class LabFlowClient(Protocol):
         overdue: bool = False,
         due_before: str | None = None,
         q: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[TaskItem]: ...
 
     async def get_task(self, task_id: int) -> TaskItem | None: ...
@@ -129,14 +156,16 @@ class LabFlowClient(Protocol):
         status: TaskStatus,
     ) -> tuple[TaskItem | None, TaskItem]: ...
 
-    async def delete_task(self, task_id: int) -> DeleteReceipt: ...
+    async def delete_task(
+        self, task_id: int, *, expected_updated_at: str | None = None
+    ) -> DeleteReceipt: ...
 
     async def list_docs(
         self,
         *,
         q: str | None = None,
         tag: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[DocSummaryItem]: ...
 
     async def get_doc(self, slug: str) -> DocDetailItem: ...

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote
@@ -20,6 +21,7 @@ from labflow_agent.clients.base import (
     TaskStatus,
     TeamItem,
     normalize_iso_datetime,
+    web_text,
 )
 
 
@@ -89,7 +91,7 @@ class LiveLabFlowClient:
     对接作业 1 LabFlow Web RESTful API 的生产级异步客户端：
     - 单飞 asyncio.Lock 获取并缓存 Bearer JWT（includeToken=true），防并发触发 429 限流；
     - 禁用重定向与 Cookie 持久化，杜绝令牌泄漏或双通道混用；
-    - 适配作业 1 真实契约（无 GET /tasks/[id]、GET /docs/[slug] 拉全文、camelCase 映射）。
+    - 适配作业 1 真实契约（游标分页、按 ID 读取与按版本删除、camelCase 映射）。
     """
 
     mode: Literal["sandbox", "live"] = "live"
@@ -105,6 +107,7 @@ class LiveLabFlowClient:
         self._base_url = base_url.rstrip("/")
         self._email = email
         self._password = password
+        self._subject: tuple[object, ...] = ()
         self._token: str | None = None
         self._login_lock = asyncio.Lock()
         self._transport = transport
@@ -114,6 +117,12 @@ class LiveLabFlowClient:
             timeout=httpx.Timeout(15.0, connect=5.0),
             transport=transport,
         )
+
+    def authority(self) -> str:
+        """非秘密指纹。切换后端或登录主体后，原审批与缓存立即失效。"""
+        principal = self._email.strip().casefold()
+        identity = f"live|{self._base_url}|{principal}|{self._subject}"
+        return hashlib.sha256(identity.encode()).hexdigest()
 
     async def _login(self, *, failed_token: str | None = None) -> str:
         async with self._login_lock:
@@ -146,6 +155,9 @@ class LiveLabFlowClient:
             token = payload.get("token") if isinstance(payload, dict) else None
             if not isinstance(token, str) or not token:
                 raise LabFlowError(502, "UPSTREAM_AUTH_ERROR", "作业 1 登录响应缺少 Bearer token")
+            user = payload.get("user")
+            if isinstance(user, dict):
+                self._subject = (user.get("id"), user.get("teamId"), user.get("role"))
             self._token = token
             return token
 
@@ -165,7 +177,7 @@ class LiveLabFlowClient:
             msg = str(err.get("message") or f"触发作业 1 限流，请 {retry_after} 秒后再试")
             raise LabFlowError(429, "TOO_MANY_REQUESTS", msg)
 
-        if not isinstance(body, dict) or not body.get("ok"):
+        if not res.is_success or not isinstance(body, dict) or body.get("ok") is not True:
             err = body.get("error", {}) if isinstance(body, dict) else {}
             raise LabFlowError(
                 res.status_code,
@@ -182,8 +194,12 @@ class LiveLabFlowClient:
         auth: bool = True,
         params: dict[str, str] | None = None,
         json_body: dict[str, Any] | None = None,
+        expected_updated_at: str | None = None,
+        page_meta: dict[str, Any] | None = None,
     ) -> Any:
         headers: dict[str, str] = {}
+        if expected_updated_at is not None:
+            headers["X-Expected-Updated-At"] = expected_updated_at
         used_token: str | None = None
         if auth:
             used_token = await self._login()
@@ -211,7 +227,10 @@ class LiveLabFlowClient:
             except Exception:
                 err_code = ""
             if err_code in ("TOKEN_EXPIRED", "UNAUTHORIZED"):
+                original_scope = self.authority()
                 new_token = await self._login(failed_token=used_token)
+                if original_scope != self.authority():
+                    raise LabFlowError(409, "SUBJECT_CHANGED", "登录主体或角色变更，请重新提交")
                 headers["Authorization"] = f"Bearer {new_token}"
                 try:
                     res = await self._client.request(
@@ -228,7 +247,51 @@ class LiveLabFlowClient:
                         f"作业 1 刷新令牌后重试失败 ({self._base_url}): {exc}",
                     ) from exc
 
-        return self._unwrap(res)
+        payload = self._unwrap(res)
+        if page_meta is not None:
+            meta = res.json().get("meta")
+            if isinstance(meta, dict):
+                page_meta.update(meta)
+        return payload
+
+    async def _pages(
+        self, path: str, params: dict[str, str], *, limit: int | None, auth: bool = True
+    ) -> list[dict[str, Any]]:
+        """limit 为返回上限。None 表示完整汇总，异常或不连续的页禁止作为完整快照。"""
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        ids: set[int] = set()
+        total: int | None = None
+        while True:
+            params["limit"] = str(100 if limit is None else min(100, max(1, limit - len(items))))
+            meta: dict[str, Any] = {}
+            batch = await self._request("GET", path, params=params, auth=auth, page_meta=meta)
+            if not isinstance(batch, list):
+                raise LabFlowError(502, "INVALID_PAGE", "列表响应不是数组")
+            if type(meta.get("total")) is int:
+                if total is not None and total != meta["total"]:
+                    raise LabFlowError(409, "PAGE_CHANGED", "分页期间列表发生变化，请重新读取")
+                total = meta["total"]
+            for item in batch:
+                if not isinstance(item, dict) or type(item.get("id")) is not int:
+                    raise LabFlowError(502, "INVALID_PAGE", "列表条目缺少合法 ID")
+                if item["id"] in ids:
+                    raise LabFlowError(409, "PAGE_CHANGED", "出现重复条目，请重新读取")
+                ids.add(item["id"])
+                items.append(item)
+            if limit is not None and len(items) >= limit:
+                return items[:limit]
+            cursor = meta.get("nextCursor")
+            if cursor is None:
+                if limit is None and len(batch) == 100 and "nextCursor" not in meta:
+                    raise LabFlowError(502, "INCOMPLETE_PAGE", "缺少完整分页元数据，请更新 Web")
+                if meta.get("hasMore") or (total is not None and len(items) != total):
+                    raise LabFlowError(502, "INCOMPLETE_PAGE", "分页响应不完整")
+                return items
+            if not isinstance(cursor, str) or not cursor or cursor in seen or not batch:
+                raise LabFlowError(502, "INVALID_PAGE", "无效或重复的分页游标")
+            seen.add(cursor)
+            params["cursor"] = cursor
 
     async def check_public_health(self) -> dict[str, object]:
         """仅访问作业 1 公开健康探针，绝不消耗登录限流额度。"""
@@ -244,11 +307,12 @@ class LiveLabFlowClient:
             }
 
     async def list_teams(self, q: str | None = None) -> list[TeamItem]:
-        params = {"q": q.strip()[:100]} if q and q.strip() else None
-        data = await self._request("GET", "/api/v1/teams", auth=False, params=params)
+        query = web_text(q or "", "q")
+        params = {"q": query} if query else None
+        data = await self._pages("/api/v1/teams", params or {}, limit=None, auth=False)
         items: list[TeamItem] = []
-        for raw in data if isinstance(data, list) else []:
-            counts = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
+        for raw in data:
+            counts = raw["counts"] if isinstance(raw.get("counts"), dict) else {}
             items.append(
                 TeamItem(
                     id=int(raw["id"]),
@@ -271,9 +335,9 @@ class LiveLabFlowClient:
         overdue: bool = False,
         due_before: str | None = None,
         q: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[TaskItem]:
-        params: dict[str, str] = {"limit": str(max(1, min(limit, 100)))}
+        params: dict[str, str] = {}
         if status:
             params["status"] = status
         if priority:
@@ -282,19 +346,22 @@ class LiveLabFlowClient:
             params["overdue"] = "true"
         if due_before:
             params["dueBefore"] = normalize_iso_datetime(due_before)
-        if q and q.strip():
-            params["q"] = q.strip()[:100]
+        if query := web_text(q or "", "q"):
+            params["q"] = query
 
-        data = await self._request("GET", "/api/v1/tasks", auth=True, params=params)
-        return [_parse_task(r) for r in (data if isinstance(data, list) else [])]
+        data = await self._pages("/api/v1/tasks", params, limit=limit)
+        return [_parse_task(r) for r in data]
 
     async def get_task(self, task_id: int) -> TaskItem | None:
-        """作业 1 无 GET /api/v1/tasks/[id]，经由可见列表安全定位。"""
-        tasks = await self.list_tasks(limit=100)
-        for t in tasks:
-            if t.id == task_id:
-                return t
-        return None
+        try:
+            item = _parse_task(await self._request("GET", f"/api/v1/tasks/{task_id}"))
+        except LabFlowError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        if item.id != task_id:
+            raise LabFlowError(502, "INVALID_TASK", "返回任务与请求 ID 不符")
+        return item
 
     async def create_task(
         self,
@@ -305,8 +372,8 @@ class LiveLabFlowClient:
         due_date: str | None = None,
     ) -> TaskItem:
         body: dict[str, Any] = {
-            "title": title.strip(),
-            "description": description.strip(),
+            "title": web_text(title, "title"),
+            "description": web_text(description, "description"),
             "priority": priority,
             "dueDate": normalize_iso_datetime(due_date) if due_date else None,
         }
@@ -326,10 +393,23 @@ class LiveLabFlowClient:
             auth=True,
             json_body={"status": status},
         )
-        return before, _parse_task(data)
+        after = _parse_task(data)
+        if after.id != task_id or after.status != status:
+            raise LabFlowError(502, "INVALID_RECEIPT", "任务更新回执与请求不符")
+        return before, after
 
-    async def delete_task(self, task_id: int) -> DeleteReceipt:
-        data = await self._request("DELETE", f"/api/v1/tasks/{task_id}", auth=True)
+    async def delete_task(
+        self, task_id: int, *, expected_updated_at: str | None = None
+    ) -> DeleteReceipt:
+        data = await self._request(
+            "DELETE", f"/api/v1/tasks/{task_id}", expected_updated_at=expected_updated_at
+        )
+        if (
+            not isinstance(data, dict)
+            or data.get("deleted") is not True
+            or data.get("id") != task_id
+        ):
+            raise LabFlowError(502, "INVALID_RECEIPT", "删除回执缺失或与目标不符")
         return DeleteReceipt(
             deleted=bool(data.get("deleted", True)),
             id=int(data.get("id", task_id)),
@@ -341,15 +421,15 @@ class LiveLabFlowClient:
         *,
         q: str | None = None,
         tag: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[DocSummaryItem]:
-        params: dict[str, str] = {"limit": str(max(1, min(limit, 100)))}
-        if q and q.strip():
-            params["q"] = q.strip()[:100]
-        if tag and tag.strip():
-            params["tag"] = tag.strip()[:24]
-        data = await self._request("GET", "/api/v1/docs", auth=True, params=params)
-        return [_parse_doc_summary(r) for r in (data if isinstance(data, list) else [])]
+        params: dict[str, str] = {}
+        if query := web_text(q or "", "q"):
+            params["q"] = query
+        if tag_filter := web_text(tag or "", "tag"):
+            params["tag"] = tag_filter
+        data = await self._pages("/api/v1/docs", params, limit=limit)
+        return [_parse_doc_summary(r) for r in data]
 
     async def get_doc(self, slug: str) -> DocDetailItem:
         safe_slug = quote(slug.strip(), safe="")

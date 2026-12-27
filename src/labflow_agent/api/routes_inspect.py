@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
-from labflow_agent.config import validate_http_url
-from labflow_agent.harness.guardrails import GuardrailError, check_no_symlink_components
+from labflow_agent.harness.guardrails import GuardrailError
 from labflow_agent.harness.manager import RunManager
+from labflow_agent.model_access import PinnedModelTransport, check_model
 
 router = APIRouter(prefix="/api/v1", tags=["Observability & Knowledge"])
 
@@ -75,7 +74,7 @@ class UpdateLlmConfigRequest(BaseModel):
     llm_api_key: str | None = Field(
         default=None,
         max_length=256,
-        description="API Key（留空则保留当前已存密钥）",
+        description="API Key（仅同一端点可留空沿用）",
     )
     clear_api_key: bool = Field(default=False, description="是否清除当前已存 API Key")
     persist_to_env: bool = Field(
@@ -85,6 +84,7 @@ class UpdateLlmConfigRequest(BaseModel):
 
 
 class TestLlmConfigRequest(BaseModel):
+    clear_api_key: bool = False
     llm_mode: Literal["demo", "openai"] = "openai"
     llm_base_url: str = Field(default="https://api.deepseek.com/v1", max_length=256)
     llm_model: str = Field(default="deepseek-chat", max_length=120)
@@ -106,6 +106,8 @@ async def health(request: Request) -> dict[str, Any]:
         "ok": True,
         "data": {
             "service": "labflow-agent-harness",
+            "session_required": bool(mgr.settings.harness_api_key.get_secret_value()),
+            "session_active": request.state.session_active,
             "version": "0.1.0",
             "mcp_sdk": "2.3.0",
             "llm_mode": mgr.settings.llm_mode,
@@ -114,6 +116,7 @@ async def health(request: Request) -> dict[str, Any]:
             "db": db_info,
             "labflow_upstream": upstream,
             "skills_tokens": {
+                "estimate": "UTF-8 bytes / 3, rounded up",
                 "l1": l1_tokens,
                 "full": full_tokens,
                 "saved": max(0, full_tokens - l1_tokens),
@@ -134,6 +137,7 @@ async def list_skills(request: Request) -> dict[str, Any]:
         "data": {
             "skills": [c.model_dump() for c in catalog],
             "metrics": {
+                "estimate": "UTF-8 bytes / 3, rounded up",
                 "l1_tokens": l1_tokens,
                 "full_tokens": full_tokens,
                 "saved_tokens": saved,
@@ -157,6 +161,21 @@ async def inspect_skill(
     except ValueError as exc:
         raise GuardrailError(400, "INVALID_SKILL_REQUEST", str(exc)) from exc
     return {"ok": True, "data": loaded.model_dump()}
+
+
+@router.post("/wiki/sync")
+async def sync_wiki(request: Request) -> dict[str, Any]:
+    """重新索引本地材料和当前上游身份可见的文档。"""
+    mgr = _get_manager(request)
+    count = await mgr.wiki.sync_corpus(labflow_client=mgr.labflow)
+    await mgr.audit.log(
+        run_id=None,
+        tool_name="wiki_sync",
+        risk_level="WRITE",
+        action="WIKI_SYNC",
+        detail={"indexed": count, "mode": mgr.settings.labflow_mode},
+    )
+    return {"ok": True, "data": {"indexed": count}}
 
 
 @router.get("/wiki")
@@ -270,58 +289,56 @@ async def test_llm_config(
             "data": {"reachable": True, "message": "离线 Demo 引擎就绪，无需 API Key。"},
         }
 
-    clean_url = validate_http_url(body.llm_base_url, "LLM_BASE_URL")
-    raw_key = (
-        body.llm_api_key.strip()
-        if body.llm_api_key is not None and body.llm_api_key.strip()
-        else mgr.settings.llm_api_key.get_secret_value().strip()
+    check_model(body.llm_model)
+    clean_url, raw_key = mgr.resolve_model_credentials(
+        body.llm_base_url, body.llm_api_key, body.clear_api_key
     )
-    if any(ch in raw_key for ch in ("\r", "\n", "\x00")):
-        raise ValueError("LLM_API_KEY 不允许包含换行或控制字符")
     headers: dict[str, str] = {"Accept": "application/json"}
     if raw_key:
         headers["Authorization"] = f"Bearer {raw_key}"
 
     try:
-        async with httpx.AsyncClient(
-            base_url=clean_url,
-            follow_redirects=False,
-            timeout=httpx.Timeout(8.0, connect=4.0),
-        ) as client:
-            res = await client.get("/models", headers=headers)
-    except httpx.HTTPError as exc:
+        async with (
+            httpx.AsyncClient(
+                base_url=clean_url,
+                transport=PinnedModelTransport(clean_url),
+                trust_env=False,
+                follow_redirects=False,
+                timeout=httpx.Timeout(8.0, connect=4.0),
+            ) as client,
+            client.stream("GET", "/models", headers=headers) as res,
+        ):
+            status = res.status_code
+    except httpx.HTTPError:
         return {
             "ok": True,
-            "data": {"reachable": False, "message": f"无法连接到 {clean_url}：{exc}"},
+            "data": {"reachable": False, "message": "无法连接模型服务，请核对网络和出站策略"},
         }
 
-    if res.status_code == 200:
+    if status == 200:
         return {
             "ok": True,
             "data": {
                 "reachable": True,
                 "status_code": 200,
-                "message": f"连通成功（HTTP 200），可直接保存并切换到模型 `{body.llm_model}`。",
+                "message": "模型列表接口可达（HTTP 200）。未验证指定模型的推理或工具调用。",
             },
         }
-    if res.status_code in (401, 403):
+    if status in (401, 403):
         return {
             "ok": True,
             "data": {
                 "reachable": False,
-                "status_code": res.status_code,
-                "message": f"鉴权未通过（HTTP {res.status_code}），请核对 API Key 是否有效。",
+                "status_code": status,
+                "message": f"鉴权未通过（HTTP {status}），请核对 API Key 是否有效。",
             },
         }
     return {
         "ok": True,
         "data": {
             "reachable": False,
-            "status_code": res.status_code,
-            "message": (
-                f"接口返回 HTTP {res.status_code}，"
-                "请确认 Base URL（需以 /v1 结尾）是否正确。"
-            ),
+            "status_code": status,
+            "message": (f"接口返回 HTTP {status}，请确认 Base URL（需以 /v1 结尾）是否正确。"),
         },
     }
 
@@ -331,45 +348,21 @@ async def get_mcp_config(request: Request) -> dict[str, Any]:
     mgr = _get_manager(request)
     ws_resolved = mgr.settings.workspace_dir.resolve()
     ws_posix = str(ws_resolved).replace("\\", "/")
-    cfg_path = ws_resolved / "configs" / "mcp.example.json"
-    safe_cfg_file = False
-    try:
-        check_no_symlink_components(cfg_path, ws_resolved)
-        safe_cfg_file = cfg_path.resolve().is_relative_to(ws_resolved) and cfg_path.is_file()
-    except ValueError:
-        safe_cfg_file = False
-    if safe_cfg_file:
-        config_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
-        # 动态替换为当前运行工作区绝对路径，避免返回写死的开发者本机路径
-        server_cfg = config_obj.get("mcpServers", {}).get("labflow-agent-mcp")
-        if isinstance(server_cfg, dict):
-            args_list = server_cfg.get("args")
-            if (
-                isinstance(args_list, list)
-                and len(args_list) >= 2
-                and args_list[0] == "--directory"
-            ):
-                args_list[1] = ws_posix
-            env_map = server_cfg.get("env")
-            if isinstance(env_map, dict):
-                env_map["HARNESS_WORKSPACE_DIR"] = ws_posix
-                env_map["LABFLOW_MODE"] = mgr.settings.labflow_mode
-                env_map["LABFLOW_BASE_URL"] = mgr.settings.labflow_base_url
-    else:
-        config_obj = {
-            "mcpServers": {
-                "labflow-agent-mcp": {
-                    "command": "uv",
-                    "args": ["--directory", ws_posix, "run", "labflow-agent", "mcp"],
-                    "env": {
-                        "PYTHONUTF8": "1",
-                        "HARNESS_WORKSPACE_DIR": ws_posix,
-                        "LABFLOW_MODE": mgr.settings.labflow_mode,
-                        "LABFLOW_BASE_URL": mgr.settings.labflow_base_url,
-                    },
-                }
+    # 最小配置仅从受控字段构造，不转发本机示例文件或其他服务的凭据。
+    config_obj = {
+        "mcpServers": {
+            "labflow-agent-mcp": {
+                "command": "uv",
+                "args": ["--directory", ws_posix, "run", "labflow-agent", "mcp"],
+                "env": {
+                    "PYTHONUTF8": "1",
+                    "HARNESS_WORKSPACE_DIR": ws_posix,
+                    "LABFLOW_MODE": mgr.settings.labflow_mode,
+                    "LABFLOW_BASE_URL": mgr.settings.labflow_base_url,
+                },
             }
         }
+    }
     return {
         "ok": True,
         "data": {
