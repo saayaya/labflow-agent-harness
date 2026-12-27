@@ -115,13 +115,14 @@ sequenceDiagram
 
 | 自编讲义章节 | 核心工程概念 | 本项目落地实现与源码位置 |
 | :--- | :--- | :--- |
-| **5.4–5.5** | Python `uv` / FastAPI `create_app()` + `lifespan` + `APIRouter` + `/docs` + SSE | `pyproject.toml`, `uv.lock`, `src/labflow_agent/api/{main.py,routes_runs.py,routes_inspect.py}` |
-| **6.2** | ReAct 循环 + OpenAI Function Calling + 连续错误/步数熔断 | `src/labflow_agent/harness/{loop.py,llm_client.py,manager.py}`（`parallel_tool_calls=False`） |
-| **6.3.2** | 官方 **`mcp==2.3.0` (`MCPServer`)** Tools / Resources / Prompts / `ToolAnnotations` | `src/labflow_agent/mcp_server/server.py`, `configs/mcp.example.json`, `tests/test_mcp_stdio.py` |
-| **6.4.1–6.4.3** | 上下文工程（写、压、隔、选）+ 动态 `<agent_status>` + 防间接提示注入 | `src/labflow_agent/harness/{context.py,guardrails.py}`（每轮随机 6 位 hex `<untrusted_data_xxxxxx>`） |
-| **6.5** | **Skills 三层渐进式披露**（L1 目录 → L2 `SKILL.md` → L3 `references/*.md`） | `skills/{weekly-standup,wiki-compiler,safe-ops-guard}/`, `src/labflow_agent/harness/skill_loader.py`（仅估算 Skills 片段，计算方法见下） |
+| **5.4** | Python `uv` / FastAPI `create_app()` + `lifespan` + `APIRouter` + `/docs` + SSE | `pyproject.toml`, `uv.lock`, `src/labflow_agent/api/{main.py,routes_runs.py,routes_inspect.py}` |
+| **5.5.2–5.5.3、6.5.1** | 官方 **`mcp==2.3.0` (`MCPServer`)** Tools / Resources / Prompts / `ToolAnnotations` | `src/labflow_agent/mcp_server/server.py`, `configs/mcp.example.json`, `tests/test_mcp_stdio.py` |
+| **6.3.1–6.3.2** | ReAct 运行循环 + OpenAI Function Calling + 连续错误/步数熔断 | `src/labflow_agent/harness/{loop.py,llm_client.py,manager.py}`（`parallel_tool_calls=False`） |
+| **6.4.1–6.4.2** | 上下文工程（写、压、隔、选）+ 动态 `<agent_status>` 状态栏 + 防间接提示注入 | `src/labflow_agent/harness/{context.py,guardrails.py}`（每轮随机 6 位 hex `<untrusted_data_xxxxxx>`） |
+| **6.5.2** | **Skills 三层渐进式披露**（L1 目录 → L2 `SKILL.md` → L3 `references/*.md`） | `skills/{weekly-standup,wiki-compiler,safe-ops-guard}/`, `src/labflow_agent/harness/skill_loader.py`（仅估算 Skills 片段，计算方法见下） |
 | **6.6.1–6.6.2** | 开放标准 `AGENTS.md` / Markdown 长期记忆 / **LLM Wiki** 编译与冲突检测 | `AGENTS.md`, `memory/{USER.md,MEMORY.md}`, `knowledge_base/{raw,wiki,schema.md}`, `src/labflow_agent/wiki/store.py` |
-| **6.7** | 方法论硬护栏（代码级权限分级、HITL 审批拦截、服务端审计日志） | `src/labflow_agent/harness/guardrails.py`, `src/labflow_agent/tools/registry.py`, 零 `innerHTML` + 严格 CSP 控制台 |
+| **6.6.3** | 方法论硬护栏（代码级权限分级、HITL 人工确认与检查点、熔断、服务端审计日志） | `src/labflow_agent/harness/guardrails.py`, `src/labflow_agent/tools/registry.py`, 零 `innerHTML` + 严格 CSP 控制台 |
+| **6.7.5** | 本地模型基础设施接入（Ollama 兼容端点预设与在线热切换） | `src/labflow_agent/model_access.py`, `src/labflow_agent/api/routes_inspect.py`, 控制台「配置 API」弹窗 |
 
 ---
 

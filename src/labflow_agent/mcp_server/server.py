@@ -1,6 +1,7 @@
 """
 LabFlow MCP 2.3.0 服务端（薄适配层）：
-- 严格采用课程讲义 6.3.2 指定的 `mcp==2.3.0` (`from mcp.server.mcpserver import MCPServer`)；
+- 严格采用课程讲义 5.5.2–5.5.3、6.5.1 指定的 `mcp==2.3.0`
+  (`from mcp.server.mcpserver import MCPServer`)；
 - 暴露 7 个 Tools（含 ToolAnnotations）、3 个 Resources、2 个 Prompts；
 - 强制 Windows UTF-8 stdio 编码且所有日志定向至 stderr，杜绝 JSON-RPC 帧污染；
 - 高危工具 `delete_task` 实行带外两阶段人工确认（Phase 1 绝不回显令牌）。
